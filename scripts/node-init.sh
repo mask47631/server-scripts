@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.4.0 · 作者：脚本编写1号
+# VERSION: 0.4.1 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -16,13 +16,14 @@
 # 0.2.4 变更：状态输出压缩为 7 行摘要（服务/端口/证书/软件/上次/客户端链接），有 Hysteria2 时直接给出客户端连接链接
 # 0.3.0 变更：新增网络优化选项 --optimize / --no-optimize（BBR + UDP 大缓冲 + 文件描述符），交互式默认询问；--check 增加「优化」状态行
 # 0.4.0 变更：新增 --with-reality（VLESS+Vision+REALITY 占 TCP 443，Nginx 退到本机 8443 承接伪装页，certbot 改 webroot 续期）；--check/收尾输出增加 REALITY 状态与 vless:// 链接
+# 0.4.1 变更：新增 Clash/Mihomo 客户端配置输出（/root/mihomo.yaml，含 hy2 + reality 两个节点）
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.4.0"
+SCRIPT_VERSION="0.4.1"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -1171,6 +1172,77 @@ enable_hy2() {
 }
 
 # ---------- 输出汇总 ----------
+
+write_clash_config() { # 生成 mihomo(Clash.Meta) 客户端配置
+  local out="/root/mihomo.yaml"
+  local server="$DOMAIN" hy_name="" rx_name="" dest="" sni=""
+  local have_hy2=0 have_rx=0 pass="" priv=""
+  IFS=$'\t' read -r dest sni < <(reality_dest_and_sni) || true
+  [[ -f /etc/hysteria/config.yaml ]] && have_hy2=1
+  [[ -f "$XRAY_CONF" ]] && have_rx=1
+  (( INSTALL_HY2 )) && have_hy2=1
+  (( REALITY )) && have_rx=1
+  (( have_hy2 || have_rx )) || return 0
+  # 未在本次安装的组件，从现有配置补齐凭据
+  if (( have_hy2 )) && [[ -z "$HY_PASSWORD" ]]; then HY_PASSWORD="$(config_password)"; fi
+  if (( have_rx )) && [[ -z "$REALITY_PUB" ]]; then
+    priv="$(sed -n 's/.*"privateKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" 2>/dev/null | head -1)"
+    [[ -n "$priv" ]] && REALITY_PUB="$(/usr/local/bin/xray x25519 -i "$priv" 2>/dev/null | awk '/PublicKey|Password/{print $NF; exit}' || true)"
+    [[ -z "$REALITY_UUID" ]] && REALITY_UUID="$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" 2>/dev/null | head -1)"
+    [[ -z "$REALITY_SID" ]] && REALITY_SID="$(sed -n 's/.*"shortIds"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" 2>/dev/null | head -1)"
+    [[ -z "$sni" ]] && sni="$(sed -n 's/.*"serverNames"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" 2>/dev/null | head -1)"
+  fi
+  hy_name="HY2-$DOMAIN"
+  rx_name="REALITY-$DOMAIN"
+  log "生成 Clash/Mihomo 客户端配置: $out ……"
+  {
+    printf '# 由 %s 生成（%s）— 适用于 Mihomo / Clash.Meta\n' "$SCRIPT_NAME" "$(date '+%F %T')"
+    printf '# 需要 mihomo 内核（Clash 原版不支持 hysteria2/vless-reality）\n'
+    if (( have_rx )); then
+      printf '# 说明：REALITY 节点已在服务端用 Xray 客户端验证通过；个别 mihomo 版本可能报\n'
+      printf '#       "REALITY authentication failed"，此时请改用 sing-box / Xray 内核的客户端。\n'
+    fi
+    printf 'mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: true\n\n'
+    printf 'proxies:\n'
+    if (( have_hy2 )); then
+      printf '  - name: "%s"\n' "$hy_name"
+      printf '    type: hysteria2\n'
+      printf '    server: %s\n' "$server"
+      printf '    port: %s\n' "$HY_PORT"
+      printf '    password: "%s"\n' "$HY_PASSWORD"
+      printf '    sni: %s\n' "$DOMAIN"
+      printf '    skip-cert-verify: false\n'
+      printf '    alpn: [h3]\n'
+    fi
+    if (( have_rx )); then
+      printf '  - name: "%s"\n' "$rx_name"
+      printf '    type: vless\n'
+      printf '    server: %s\n' "$server"
+      printf '    port: %s\n' "$REALITY_PORT"
+      printf '    uuid: "%s"\n' "$REALITY_UUID"
+      printf '    network: tcp\n'
+      printf '    udp: true\n'
+      printf '    tls: true\n'
+      printf '    flow: xtls-rprx-vision\n'
+      printf '    servername: %s\n' "$sni"
+      printf '    client-fingerprint: chrome\n'
+      printf '    reality-opts:\n'
+      printf '      public-key: "%s"\n' "$REALITY_PUB"
+      printf '      short-id: "%s"\n' "$REALITY_SID"
+    fi
+    printf '\nproxy-groups:\n  - name: "PROXY"\n    type: select\n    proxies:\n'
+    (( have_hy2 )) && printf '      - "%s"\n' "$hy_name"
+    (( have_rx )) && printf '      - "%s"\n' "$rx_name"
+    printf '      - DIRECT\n\n'
+    printf 'rules:\n'
+    printf '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n'
+    printf '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n'
+    printf '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n'
+    printf '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n'
+    printf '  - MATCH,PROXY\n'
+  } | apply_file "$out" 600
+}
+
 print_summary() {
   local link="" client=""
   link="hysteria2://$HY_PASSWORD@$DOMAIN:$HY_PORT/?sni=$DOMAIN#$DOMAIN"
@@ -1234,6 +1306,9 @@ tls:
     elif [[ -n "$REALITY_PUB" ]]; then
       echo "    $(reality_link)"
     fi
+  fi
+  if (( INSTALL_HY2 || REALITY )); then
+    echo "  - Clash/Mihomo 客户端: /root/mihomo.yaml（mixed-port 7890，需 mihomo 内核）"
   fi
   echo "  - 随时查看节点状态: bash $SCRIPT_NAME --check（只读；退出码 0=健康/1=未安装/2=异常）"
   echo
@@ -1367,6 +1442,7 @@ main() {
     write_hy2_config
     enable_hy2
   fi
+  write_clash_config
   print_summary
   if (( REALITY_FAIL )); then
     die "Xray（REALITY）未成功运行：journalctl -u xray-reality -n 50 查看；修复后重跑本脚本"
