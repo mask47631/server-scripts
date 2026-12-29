@@ -72,7 +72,7 @@ main "$@"
 ## 使用方式
 
 ```bash
-git clone https://github.com/你的用户名/server-scripts.git
+git clone https://github.com/mask47631/server-scripts.git
 cd server-scripts
 
 ./scripts/disk-check.sh                  # 默认 dry-run，先看计划
