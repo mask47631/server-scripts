@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.6.0 · 作者：脚本编写1号
+# VERSION: 0.6.1 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -32,13 +32,14 @@
 # 0.5.8 变更：apt 增加 DPkg::Lock::Timeout=180（等 unattended-upgrades 释放锁），失败提示区分锁占用与 EOL
 # 0.5.9 变更：装依赖前检测 unattended-upgrades 并等待/停止它，避免新装系统 dpkg 锁长时间占用导致 apt 失败
 # 0.6.0 变更：--check 的伪装模式改按 nginx 站点（proxy_pass/本地目录）判断，修 REALITY 下改了转发仍显示 file 模式的问题
+# 0.6.1 变更：修 REALITY 模式下 --check 误报「nginx 在跑但 443/tcp 无监听」（443 归 Xray），并在判定前重试一次端口探测
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.6.0"
+SCRIPT_VERSION="0.6.1"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -505,6 +506,11 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
 
   hp="$(config_port)"; hp="${hp:-443}"
   raw_u443="$(port_show udp "$hp")"; raw_t443="$(port_show tcp 443)"
+  # xray/nginx 重启瞬间可能查不到监听，重试一次再判定
+  if [[ "$raw_t443" == "无" ]]; then
+    sleep 2
+    raw_t443="$(port_show tcp 443)"
+  fi
   local p8443=""
   if [[ "$(systemctl is-enabled xray-reality 2>/dev/null || true)" == enabled ]]; then
     p8443="$(port_brief tcp "$NGX_TLS_PORT")"
@@ -519,7 +525,15 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
     issues=$((issues+1)); echo "  ✗ $HY2_UNIT 在跑但 $hp/udp 无监听"
   fi
   if [[ "$ngx_st" == active && "$raw_t443" == "无" ]]; then
-    issues=$((issues+1)); echo "  ✗ nginx 在跑但 443/tcp 无监听"
+    if [[ "$(systemctl is-enabled xray-reality 2>/dev/null || true)" == enabled ]]; then
+      : # REALITY 模式下 443/TCP 由 Xray 接管，nginx 只负责 80 与 8443
+    else
+      issues=$((issues+1)); echo "  ✗ nginx 在跑但 443/tcp 无监听"
+    fi
+  fi
+  # REALITY 已启用：443 必须有监听（Xray），否则备份通道不可用
+  if [[ "$(systemctl is-enabled xray-reality 2>/dev/null || true)" == enabled && "$raw_t443" == "无" ]]; then
+    issues=$((issues+1)); echo "  ✗ REALITY 已启用但 443/tcp 无监听（Xray 未绑定成功）"
   fi
 
   if [[ -n "$dom" && -f "/etc/letsencrypt/live/$dom/cert.pem" ]]; then
