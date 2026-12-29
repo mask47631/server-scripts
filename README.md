@@ -115,7 +115,17 @@ vless://<uuid>@你的域名:443?encryption=none&security=reality&sni=你的域�
 
 重跑不会更换 uuid / 私钥 / shortId，已发出的链接继续有效。
 
-### 8. Clash / Mihomo 客户端配置
+### 8. 节点命名与 Clash 配置
+
+执行过程中会问一次节点名称：
+
+```
+请输入节点名称（客户端里显示的名字，如 HK-1；留空则用域名）: HK-1
+```
+
+生成的客户端节点名就是 `HK-1-HY2` 与 `HK-1-REALITY`，分享链接的备注名同步（`hysteria2://…#HK-1-HY2`、`vless://…#HK-1-REALITY`）。名称会写进 `/var/lib/node-init/state.json`，之后 `--check` 显示的链接也用这个名字。
+
+### 9. Clash / Mihomo 客户端配置
 
 脚本执行结束会额外生成一份可直接使用的客户端配置：
 
@@ -123,7 +133,7 @@ vless://<uuid>@你的域名:443?encryption=none&security=reality&sni=你的域�
 /root/mihomo.yaml
 ```
 
-内容包含当前已部署的全部节点（`HY2-<域名>` 与 `REALITY-<域名>`，两者都在时自动组成 `PROXY` 选择组），`mixed-port: 7890`，局域网直连规则。需要 **mihomo / Clash.Meta 内核**（Clash 原版不支持 hysteria2 与 vless-reality）。
+内容包含当前已部署的全部节点（`<名称>-HY2` 与 `<名称>-REALITY`，两者都在时自动组成 `PROXY` 选择组），`mixed-port: 7890`，局域网直连规则。需要 **mihomo / Clash.Meta 内核**（Clash 原版不支持 hysteria2 与 vless-reality）。
 
 ```bash
 # 拷到本地后用 mihomo 内核客户端加载（Clash Verge Rev / Mihomo Party / OpenClash 等）

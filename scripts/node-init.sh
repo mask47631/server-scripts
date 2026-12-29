@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.4.4 · 作者：脚本编写1号
+# VERSION: 0.4.5 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -20,13 +20,14 @@
 # 0.4.2 变更：Clash 配置增加客户端兼容性提示（个别 mihomo 版本 REALITY 握手失败时改用 sing-box/Xray 内核）
 # 0.4.3 变更：Xray 固定 v25.12.8（26.x 的 X25519MLKEM768 REALITY 与 mihomo 不兼容，实测 mihomo 握手失败）
 # 0.4.4 变更：安全与健壮性修复——hy2 config 600 且属主改为服务用户；续期钩子补 nginx reload；REALITY 模式不再误报 443 占用；备份名加纳秒防同秒覆盖；nginx -t 失败给出明确错误
+# 0.4.5 变更：新增节点名称输入（写入 state.json），客户端节点名改为 <名称>-HY2 / <名称>-REALITY，分享链接备注同步
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.4.4"
+SCRIPT_VERSION="0.4.5"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -55,6 +56,7 @@ REALITY_FAIL=0
 MASK_MODE=""          # proxy=转发链接 / file=自备文件
 MASK_URL=""
 DOMAIN=""
+NODE_NAME=""          # 客户端显示的节点名（用于 Clash 节点名与分享链接备注）
 EMAIL=""
 HY_PORT="443"
 HY_PASSWORD=""
@@ -276,6 +278,7 @@ state_write() { # $1=success|failed  $2=退出码；尽力而为，绝不因写�
     printf '  "last_run_result": "%s",\n' "$result"
     printf '  "last_run_exit": "%s",\n' "$code"
     printf '  "domain": "%s",\n' "$dom"
+    printf '  "node_name": "%s",\n' "${NODE_NAME:-$(state_get node_name)}"
     printf '  "masq_mode": "%s"\n' "$mode"
     printf '}\n'
   } >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
@@ -413,6 +416,7 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
   fi
 
   iat="$(state_get installed_at)"
+  [[ -z "$NODE_NAME" ]] && NODE_NAME="$(state_get node_name)"
   mode="$(config_masq_mode)"; target="$(config_masq_target)"
   line="已部署 · ${dom:-域名未知}"
   [[ -n "$mode" ]] && line+=" · $mode 模式"
@@ -536,7 +540,7 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
     pass="$(config_password)"
     if [[ -n "$pass" && -n "$dom" ]]; then
       masked="${pass:0:4}…"
-      echo "客户端 hysteria2://$pass@$dom:$hp/?sni=$dom#$dom"
+      echo "客户端 hysteria2://$pass@$dom:$hp/?sni=$dom#${NODE_NAME:-$dom}-HY2"
       echo "       （链接含明文密码；脱敏 $masked，共 ${#pass} 位）"
     else
       echo "客户端 无法生成（缺密码或域名）"
@@ -594,6 +598,18 @@ ask_domain() {
   echo
   read -r -p "请输入你的域名（如 node.example.com）: " DOMAIN || die "输入被中断"
   [[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]] || die "域名格式不正确: $DOMAIN"
+}
+
+ask_node_name() { # 客户端显示名：默认用域名；节点名形如 <名称>-HY2 / <名称>-REALITY
+  echo
+  read -r -p "请输入节点名称（客户端里显示的名字，如 HK-1；留空则用域名）: " NODE_NAME || die "输入被中断"
+  NODE_NAME="${NODE_NAME//\"/}"
+  NODE_NAME="${NODE_NAME//\'/}"
+  NODE_NAME="${NODE_NAME//#/}"
+  NODE_NAME="${NODE_NAME//\\/}"
+  NODE_NAME="$(printf '%s' "$NODE_NAME" | tr -d '[:cntrl:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-40)"
+  [[ -n "$NODE_NAME" ]] || NODE_NAME="$DOMAIN"
+  log "节点名称: $NODE_NAME（客户端显示为 ${NODE_NAME}-HY2 / ${NODE_NAME}-REALITY）"
 }
 
 ask_email() {
@@ -862,8 +878,8 @@ reality_link() { # 拼接客户端 vless:// 链接
   local dest="" sni="" host=""
   IFS=$'\t' read -r dest sni < <(reality_dest_and_sni) || true
   host="${DOMAIN:-$(public_ip)}"
-  printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&flow=xtls-rprx-vision#REALITY-%s' \
-    "$REALITY_UUID" "$host" "$REALITY_PORT" "$sni" "$REALITY_PUB" "$REALITY_SID" "$sni"
+  printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&flow=xtls-rprx-vision#%s-REALITY' \
+    "$REALITY_UUID" "$host" "$REALITY_PORT" "$sni" "$REALITY_PUB" "$REALITY_SID" "${NODE_NAME:-$sni}"
 }
 
 install_pkgs() {
@@ -1219,8 +1235,8 @@ write_clash_config() { # 生成 mihomo(Clash.Meta) 客户端配置
     [[ -z "$REALITY_SID" ]] && REALITY_SID="$(sed -n 's/.*"shortIds"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" 2>/dev/null | head -1)"
     [[ -z "$sni" ]] && sni="$(sed -n 's/.*"serverNames"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" 2>/dev/null | head -1)"
   fi
-  hy_name="HY2-$DOMAIN"
-  rx_name="REALITY-$DOMAIN"
+  hy_name="${NODE_NAME:-$DOMAIN}-HY2"
+  rx_name="${NODE_NAME:-$DOMAIN}-REALITY"
   log "生成 Clash/Mihomo 客户端配置: $out ……"
   {
     printf '# 由 %s 生成（%s）— 适用于 Mihomo / Clash.Meta\n' "$SCRIPT_NAME" "$(date '+%F %T')"
@@ -1272,7 +1288,7 @@ write_clash_config() { # 生成 mihomo(Clash.Meta) 客户端配置
 
 print_summary() {
   local link="" client=""
-  link="hysteria2://$HY_PASSWORD@$DOMAIN:$HY_PORT/?sni=$DOMAIN#$DOMAIN"
+  link="hysteria2://$HY_PASSWORD@$DOMAIN:$HY_PORT/?sni=$DOMAIN#${NODE_NAME:-$DOMAIN}-HY2"
   client="server: $DOMAIN:$HY_PORT
 auth: $HY_PASSWORD
 tls:
@@ -1412,6 +1428,7 @@ main() {
     log "未选伪装网页：Hysteria2 伪装回退暂指向 $MASK_URL（可稍后编辑 /etc/hysteria/config.yaml）"
   fi
   ask_domain
+  ask_node_name
   ask_email
   if (( INSTALL_HY2 )); then ask_port; fi
 
