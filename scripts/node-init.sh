@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.4 · 作者：脚本编写1号
+# VERSION: 0.5.5 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -26,13 +26,14 @@
 # 0.5.2 变更：网络优化并入组件菜单（4 号选项 / all 全选），不再单独追问；执行计划展示优化项
 # 0.5.3 变更：REALITY 单独部署不再强制签证书；--no-optimize/--no-reality 优先于菜单；--show-secret 写入帮助；--check 不再对纯 REALITY 误报证书缺失
 # 0.5.4 变更：--check 在 REALITY 模式下增加 8443 回落站点监听检查
+# 0.5.5 变更：签发前增加本机 ACME 自检（80 是否真能返回挑战文件）；失败提示改为可执行的排查清单
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.4"
+SCRIPT_VERSION="0.5.5"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -1204,8 +1205,23 @@ issue_cert() {
   if (( INSTALL_WEB )); then
     if (( REALITY )); then
       (( DRY_RUN )) || mkdir -p "$ACME_ROOT" 2>/dev/null || true
+      if (( ! DRY_RUN )) && command -v curl >/dev/null 2>&1; then
+        # 本机自检：80 是否真能把挑战文件吐出来（监听地址/本地拦截能提前暴露）
+        local probe=".ni-probe-$$" probe_ok=0
+        mkdir -p "$ACME_ROOT/.well-known/acme-challenge" 2>/dev/null || true
+        printf 'ok' > "$ACME_ROOT/.well-known/acme-challenge/$probe" 2>/dev/null || true
+        local probe_body=""
+        probe_body="$(curl -fsS --max-time 5 -H "Host: $DOMAIN" "http://127.0.0.1/.well-known/acme-challenge/$probe" 2>/dev/null || true)"
+        [[ "$probe_body" == "ok" ]] && probe_ok=1
+        rm -f "$ACME_ROOT/.well-known/acme-challenge/$probe" 2>/dev/null || true
+        if (( probe_ok )); then
+          log "本机 ACME 自检通过：80 端口能返回挑战文件"
+        else
+          warn "本机 ACME 自检失败：127.0.0.1:80 没有返回挑战文件，签发大概率失败（检查 nginx 是否监听 0.0.0.0:80、是否有别的服务占用 80）"
+        fi
+      fi
       run certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" "${args[@]}" \
-        || die "证书签发失败（webroot 模式；检查 DNS 指向与 80 端口）。修复后重跑本脚本即可"
+        || die "证书签发失败（webroot）。按顺序排查：① 云厂商安全组/防火墙放行 80/tcp；② 服务器内 ufw/iptables 放行 80；③ DNS A 记录指向本机公网 IP；④ 域名前有 Cloudflare 等 CDN/隧道时 HTTP-01 必被挡（LE 只会看到 CDN 的 IP 或直接 403），需改用 DNS-01 或临时关闭代理。修好后重跑本脚本"
       if (( ! DRY_RUN )) && [[ -f "/etc/letsencrypt/renewal/$DOMAIN.conf" ]] \
          && grep -qE '^authenticator = nginx' "/etc/letsencrypt/renewal/$DOMAIN.conf"; then
         log "续期方式的 authenticator 仍是 nginx，改为 webroot（需重签一次以写入续期配置）……"
@@ -1214,7 +1230,7 @@ issue_cert() {
       fi
     else
       run certbot --nginx -d "$DOMAIN" --redirect "${args[@]}" \
-        || die "证书签发失败（常见原因：DNS 未解析到本机 / 80 端口不通）。已装好的部分保留；修复后重跑本脚本即可"
+        || die "证书签发失败。按顺序排查：① 云安全组/防火墙是否放行 80/tcp；② 域名是否已解析到本机公网 IP；③ 域名前有 CDN/Cloudflare 时 LE 无法回源（HTTP-01 只能直连源站），请关掉代理或改用 DNS-01。已装好的部分保留，修好后重跑本脚本"
     fi
   else
     run certbot certonly --standalone -d "$DOMAIN" "${args[@]}" \
