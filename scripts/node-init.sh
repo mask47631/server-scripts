@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.0 · 作者：脚本编写1号
+# VERSION: 0.5.1 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -22,13 +22,14 @@
 # 0.4.4 变更：安全与健壮性修复——hy2 config 600 且属主改为服务用户；续期钩子补 nginx reload；REALITY 模式不再误报 443 占用；备份名加纳秒防同秒覆盖；nginx -t 失败给出明确错误
 # 0.4.5 变更：新增节点名称输入（写入 state.json），客户端节点名改为 <名称>-HY2 / <名称>-REALITY，分享链接备注同步
 # 0.5.0 变更（代码审查修复）：证书未到期时补同步到 hysteria；REALITY→非REALITY 时停用 xray 释放 443；dry-run 不创建目录；file 模式不覆盖用户首页；UDP 自占用不再误报；已部署判定要求 installed_at；Xray 按架构下载并校验 SHA256；Xray 配置/私钥改 600；--check 默认脱敏（--show-secret 显示完整）；nginx -t 失败回滚备份；转发 URL 严格校验；systemd 检测用 /run/systemd/system；失败时恢复被停的 Xray
+# 0.5.1 变更：REALITY 并入组件菜单（3 选项 / all 全选），不再单独追问；计划与帮助同步
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.0"
+SCRIPT_VERSION="0.5.1"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -41,7 +42,6 @@ INSTALL_WEB=0
 NET_TUNE=0            # 网络优化（BBR/UDP 缓冲/文件描述符）
 NET_TUNE_SET=0        # 是否已由 --optimize/--no-optimize 显式指定
 REALITY=0             # VLESS + Vision + REALITY（占用 TCP 443）
-REALITY_SET=0         # 是否已由 --reality/--no-reality 显式指定
 REALITY_PORT=443
 REALITY_DEST="www.microsoft.com:443"   # 未装 nginx 时借用的真实站点
 REALITY_SNI="www.microsoft.com"
@@ -102,8 +102,9 @@ usage() {
 
 说明:
   在 Debian/Ubuntu 节点上交互式安装以下项目（可多选）:
-    1) Hysteria2    — 节点代理服务（官方脚本安装，systemd 常驻）
+    1) Hysteria2    — 节点代理服务（官方脚本安装，systemd 常驻，UDP 443）
     2) 伪装网页     — Nginx 站点（转发到现成网站 或 自备静态文件）
+    3) VLESS+REALITY — TCP 443 兜底通道（Nginx 会退到本机 8443 承接伪装页）
   输入域名后，脚本通过 certbot 自动签发 Let's Encrypt 证书（HTTP-01），
   并配置自动续期；续期后证书自动同步给 Hysteria2 并重载服务。
   完成后输出 Hysteria2 服务端配置与客户端分享链接。
@@ -571,18 +572,20 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
 # ---------- 交互问答 ----------
 ask_menu() {
   echo
-  echo "${C_BOLD}请选择要安装的项目（可多选，空格分隔，如「1 2」；全选输 all）:${C_END}"
-  echo "  1) Hysteria2（节点代理服务）"
+  echo "${C_BOLD}请选择要安装的项目（可多选，空格分隔，如「1 2」或「1 2 3」；全选输 all）:${C_END}"
+  echo "  1) Hysteria2（节点代理服务，UDP 443）"
   echo "  2) 伪装网页（Nginx + 自动 SSL）"
+  echo "  3) VLESS + REALITY（TCP 443 兜底通道，专治封 UDP 的网络）"
   local -a sel=()
-  read -r -a sel -p "选择 [1 2]: " || die "输入被中断"
+  read -r -a sel -p "选择 [1 2 3]: " || die "输入被中断"
   ((${#sel[@]})) || die "未选择任何项目（已取消）。只想查看当前状态请用: bash $SCRIPT_NAME --check"
   local it=""
   for it in "${sel[@]}"; do
     case "$it" in
       1) INSTALL_HY2=1 ;;
       2) INSTALL_WEB=1 ;;
-      all|a|ALL) INSTALL_HY2=1; INSTALL_WEB=1 ;;
+      3) REALITY=1 ;;
+      all|a|ALL) INSTALL_HY2=1; INSTALL_WEB=1; REALITY=1 ;;
       *) die "无效选择: $it" ;;
     esac
   done
@@ -713,6 +716,13 @@ show_plan() {
   if (( INSTALL_WEB )); then
     echo "  - 伪装网页  : Nginx 站点 $DOMAIN（$mask_desc）"
   fi
+  if (( REALITY )); then
+    if (( INSTALL_WEB )); then
+      echo "  - REALITY   : VLESS+Vision 占 TCP $REALITY_PORT，Nginx 退到本机 $NGX_TLS_PORT 承接伪装页"
+    else
+      echo "  - REALITY   : VLESS+Vision 占 TCP $REALITY_PORT（回落借用 $REALITY_DEST）"
+    fi
+  fi
   echo "  - SSL 证书  : Let's Encrypt（certbot，HTTP-01），自动续期 + 续期后自动同步给 Hysteria2"
   echo "  - 域名/邮箱 : $DOMAIN / ${EMAIL:-（无邮箱注册）}"
   echo "  - 不动的部分: 防火墙、SSH、其它已有站点；被覆盖文件均先备份 .bak.<时间戳>"
@@ -786,7 +796,7 @@ install_xray() {
   esac
   log "安装 Xray（REALITY）……"
   if (( DRY_RUN )); then
-    log "[dry-run] 将要执行: curl -fsSL $url -o /tmp/xray.zip && unzip -oq /tmp/xray.zip -d /tmp/xray && install -m755 /tmp/xray/xray /usr/local/bin/xray"
+    log "[dry-run] 将要执行: curl -fsSL $url -o <mktemp>/xray.zip && 校验 SHA256 && unzip 并 install 到 /usr/local/bin/xray"
     return 0
   fi
   local xv=""
@@ -1436,8 +1446,8 @@ main() {
       --redeploy) REDEPLOY_OK=1 ;;
       --optimize) NET_TUNE=1; NET_TUNE_SET=1 ;;
       --no-optimize) NET_TUNE=0; NET_TUNE_SET=1 ;;
-      --reality) REALITY=1; REALITY_SET=1 ;;
-      --no-reality) REALITY=0; REALITY_SET=1 ;;
+      --reality) REALITY=1 ;;
+      --no-reality) REALITY=0 ;;
       --check|--status) CHECK_ONLY=1 ;;
       --show-secret) SHOW_SECRET=1 ;;
       --help|-h) usage; exit 0 ;;
@@ -1483,13 +1493,8 @@ main() {
       NET_TUNE=0
     fi
   fi
-  if (( REALITY_SET == 0 )); then
-    echo
-    if confirm "是否同时启用 VLESS + REALITY（占用 TCP 443，UDP 被封的网络也能用；Nginx 会退到本机 $NGX_TLS_PORT 承接伪装页）？" n; then
-      REALITY=1
-    else
-      REALITY=0
-    fi
+  if (( REALITY )) && (( INSTALL_WEB == 0 )) && systemctl is-active --quiet nginx 2>/dev/null; then
+    die "REALITY 单独安装需要 80 端口做证书校验，但本机 nginx 正在占用 80。请把「2) 伪装网页」一起选上（REALITY 会复用它的证书与本地 8443 回落）"
   fi
   if (( INSTALL_WEB )); then
     ask_masq
