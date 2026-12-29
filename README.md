@@ -55,6 +55,8 @@ sudo bash node-init.sh --redeploy --yes   # 明确覆盖重装（原文件先备
 | `--redeploy` | 允许在已部署的机器上非交互重装 |
 | `--optimize` | 应用网络优化（BBR + UDP 大缓冲 + 文件描述符） |
 | `--no-optimize` | 跳过网络优化（默认交互式会询问） |
+| `--reality` | 同时启用 VLESS + REALITY（占 TCP 443，nginx 退到本机 8443） |
+| `--no-reality` | 不启用 REALITY（默认） |
 | `--help` | 显示帮助 |
 
 ### 6. 网络优化（`--optimize`）
@@ -82,6 +84,36 @@ bash node-init.sh --check                          # 会有一行「优化   bbr
 ```
 
 不想要就别加 `--optimize`；交互式安装时脚本会问一次（默认 Y），也可以用 `--no-optimize` 明确跳过。
+
+### 7. REALITY（TCP 443 兜底通道，`--reality`）
+
+Hysteria2 走 UDP，遇到只放行 TCP 443 的网络（酒店、校园、部分公司）会连不上。加 `--reality` 会同时部署一条 **VLESS + Vision + REALITY** 的 TCP 通道做兜底。
+
+端口分配（关键）：
+
+| 端口 | 归属 |
+|---|---|
+| TCP 443 | Xray REALITY（对外唯一 TLS 入口） |
+| 127.0.0.1:8443 | Nginx（只监听本机，作为 REALITY 的回落目标） |
+| TCP 80 | Nginx（ACME 验证 + 跳转 HTTPS） |
+| UDP 443 | Hysteria2（不变） |
+
+浏览 `https://你的域名` 时：443 上是 Xray，普通浏览器流量被原样转给本机 8443 的 Nginx，所以你看到的仍然是**自己的域名 + 真证书 + 伪装网页**；只有持有密钥的客户端才会被识别为代理流量。
+
+证书改为 webroot 方式签发（不再用 `certbot --nginx`），脚本会把续期方式一并迁移，可用 `certbot renew --dry-run` 验证。
+
+```bash
+sudo bash node-init.sh --redeploy --yes --reality      # 已有部署上追加 REALITY
+sudo bash node-init.sh --redeploy --yes --no-reality   # 退回纯 Hysteria2 拓扑
+```
+
+结束时与 `--check` 都会给出客户端链接：
+
+```
+vless://<uuid>@你的域名:443?encryption=none&security=reality&sni=你的域名&fp=chrome&pbk=<公钥>&sid=<shortId>&type=tcp&flow=xtls-rprx-vision#REALITY-你的域名
+```
+
+重跑不会更换 uuid / 私钥 / shortId，已发出的链接继续有效。
 
 ### 注意事项
 

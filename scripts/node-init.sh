@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.3.0 · 作者：脚本编写1号
+# VERSION: 0.4.0 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -15,13 +15,14 @@
 # 0.2.3 变更：裸跑时先检测并打印现状，再问是否重新部署（默认保持现状退出）；空选择提示改用 --check
 # 0.2.4 变更：状态输出压缩为 7 行摘要（服务/端口/证书/软件/上次/客户端链接），有 Hysteria2 时直接给出客户端连接链接
 # 0.3.0 变更：新增网络优化选项 --optimize / --no-optimize（BBR + UDP 大缓冲 + 文件描述符），交互式默认询问；--check 增加「优化」状态行
+# 0.4.0 变更：新增 --with-reality（VLESS+Vision+REALITY 占 TCP 443，Nginx 退到本机 8443 承接伪装页，certbot 改 webroot 续期）；--check/收尾输出增加 REALITY 状态与 vless:// 链接
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.3.0"
+SCRIPT_VERSION="0.4.0"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -33,6 +34,19 @@ INSTALL_HY2=0
 INSTALL_WEB=0
 NET_TUNE=0            # 网络优化（BBR/UDP 缓冲/文件描述符）
 NET_TUNE_SET=0        # 是否已由 --optimize/--no-optimize 显式指定
+REALITY=0             # VLESS + Vision + REALITY（占用 TCP 443）
+REALITY_SET=0         # 是否已由 --reality/--no-reality 显式指定
+REALITY_PORT=443
+REALITY_DEST="www.microsoft.com:443"   # 未装 nginx 时借用的真实站点
+REALITY_SNI="www.microsoft.com"
+NGX_TLS_PORT=8443     # REALITY 模式下 nginx 的本地 TLS 端口（REALITY 的回落目标）
+XRAY_CONF="/usr/local/etc/xray/config.json"
+ACME_ROOT="/var/www/acme"
+REALITY_UUID=""
+REALITY_PRIV=""
+REALITY_PUB=""
+REALITY_SID=""
+REALITY_FAIL=0
 MASK_MODE=""          # proxy=转发链接 / file=自备文件
 MASK_URL=""
 DOMAIN=""
@@ -69,6 +83,8 @@ usage() {
   --redeploy  已部署时允许非交互重新部署（与 --yes 同用时必须显式指定，防误覆盖）
   --optimize  应用网络优化：BBR 拥塞控制 + UDP 大缓冲（25MB）+ 文件描述符上限
   --no-optimize  跳过网络优化（默认交互式会询问）
+  --reality   同时启用 VLESS+Reality（占 TCP 443，Nginx 退到本机 8443 承接伪装页）
+  --no-reality  不启用 Reality（默认）
   --check     只读状态检查（别名 --status）：不写任何文件、无需 root，适合 cron/监控；
               报告安装痕迹、组件版本、服务状态、端口监听、证书有效期、配置摘要（密码脱敏）、
               上次执行结果。退出码：0=已安装且健康  1=未安装  2=已安装但存在异常
@@ -487,6 +503,15 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
     fi
   fi
 
+  if [[ -f "$XRAY_CONF" ]]; then
+    local rx_st="" rx_sni="" rx_port=""
+    rx_st="$(systemctl is-active xray-reality 2>/dev/null || true)"
+    rx_port="${REALITY_PORT}"
+    rx_sni="$(sed -n 's/.*"serverNames"[[:space:]]*:[[:space:]]*\[ *"\([^"]*\)".*/\1/p' "$XRAY_CONF" | head -1)"
+    echo "REALITY  xray-reality=${rx_st:-未注册}  tcp/$rx_port  sni=${rx_sni:-?}"
+    [[ "$rx_st" == active ]] || { issues=$((issues+1)); echo "  ✗ Xray(REALITY) 未运行 → journalctl -u xray-reality -n 50"; }
+  fi
+
   if [[ -f "$STATE_FILE" ]]; then
     res="$(state_get last_run_result)"; at="$(state_get last_run_at)"
     ver="$(state_get last_run_version)"; ec="$(state_get last_run_exit)"
@@ -694,9 +719,143 @@ EOF
   return 0
 }
 
+
+# ---------- REALITY（Hysteria2 的 TCP 兜底通道） ----------
+reality_dest_and_sni() { # 输出 dest 与 SNI（无伪装站点时借用真实大站）
+  if (( INSTALL_WEB )); then
+    printf '%s\t%s\n' "127.0.0.1:$NGX_TLS_PORT" "$DOMAIN"
+  else
+    printf '%s\t%s\n' "$REALITY_DEST" "$REALITY_SNI"
+  fi
+}
+
+install_xray() {
+  local url="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
+  log "安装 Xray（REALITY）……"
+  if (( DRY_RUN )); then
+    log "[dry-run] 将要执行: curl -fsSL $url -o /tmp/xray.zip && unzip -oq /tmp/xray.zip -d /tmp/xray && install -m755 /tmp/xray/xray /usr/local/bin/xray"
+    return 0
+  fi
+  if command -v xray >/dev/null 2>&1; then
+    log "Xray 已存在: $(xray version 2>/dev/null | head -1)"
+    return 0
+  fi
+  curl -fsSL -o /tmp/xray.zip "$url" || die "Xray 下载失败（检查到 GitHub 的网络）"
+  rm -rf /tmp/xray
+  mkdir -p /tmp/xray
+  unzip -oq /tmp/xray.zip -d /tmp/xray || die "解压 Xray 失败（缺少 unzip？）"
+  install -m 755 /tmp/xray/xray /usr/local/bin/xray
+  log "Xray 已安装: $(/usr/local/bin/xray version 2>/dev/null | head -1)"
+}
+
+gen_reality_keys() { # 已有配置则沿用（幂等，避免已发出的客户端链接失效）
+  local kp=""
+  if (( DRY_RUN )); then
+    REALITY_PRIV="(dry-run)"; REALITY_PUB="(dry-run)"; REALITY_UUID="(dry-run)"; REALITY_SID="(dry-run)"
+    return 0
+  fi
+  if [[ -f "$XRAY_CONF" ]]; then
+    REALITY_PRIV="$(sed -n 's/.*"privateKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" | head -1)"
+    REALITY_UUID="$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" | head -1)"
+    REALITY_SID="$(sed -n 's/.*"shortIds"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "$XRAY_CONF" | head -1)"
+  fi
+  if [[ -z "$REALITY_PRIV" ]]; then
+    kp="$(/usr/local/bin/xray x25519 2>/dev/null || true)"
+    REALITY_PRIV="$(printf '%s\n' "$kp" | awk -F': *' '/PrivateKey/{print $2; exit}')"
+    REALITY_PUB="$(printf '%s\n' "$kp" | awk '/PublicKey|Password/{print $NF; exit}')"
+  fi
+  [[ -n "$REALITY_UUID" ]] || REALITY_UUID="$(/usr/local/bin/xray 2>/dev/null uuid || cat /proc/sys/kernel/random/uuid)"
+  [[ -n "$REALITY_SID" ]] || REALITY_SID="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  if [[ -z "$REALITY_PUB" && -n "$REALITY_PRIV" ]]; then
+    REALITY_PUB="$(/usr/local/bin/xray x25519 -i "$REALITY_PRIV" 2>/dev/null | awk '/PublicKey|Password/{print $NF; exit}' || true)"
+  fi
+  log "REALITY 凭据就绪（uuid ${REALITY_UUID:0:8}…，shortId ${REALITY_SID:0:8}…）"
+}
+
+write_xray_config() {
+  local dest="" sni=""
+  IFS=$'\t' read -r dest sni < <(reality_dest_and_sni) || true
+  log "写入 Xray 配置（REALITY dest=$dest / SNI=$sni）……"
+  mkdir -p "${XRAY_CONF%/*}" 2>/dev/null || true
+  apply_file "$XRAY_CONF" 644 <<JSON
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "port": $REALITY_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [ { "id": "$REALITY_UUID", "flow": "xtls-rprx-vision", "email": "reality" } ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "dest": "$dest",
+          "serverNames": [ "$sni" ],
+          "privateKey": "$REALITY_PRIV",
+          "shortIds": [ "$REALITY_SID" ]
+        }
+      },
+      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+    }
+  ],
+  "outbounds": [ { "protocol": "freedom" } ]
+}
+JSON
+}
+
+write_xray_unit() {
+  log "写入 Xray 服务单元……"
+  apply_file /etc/systemd/system/xray-reality.service 644 <<UNIT
+[Unit]
+Description=Xray VLESS+Vision+REALITY (TCP $REALITY_PORT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/xray run -config $XRAY_CONF
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+enable_xray() {
+  if (( DRY_RUN )); then
+    log "[dry-run] 将要执行: systemctl daemon-reload && systemctl enable --now xray-reality"
+    return 0
+  fi
+  systemctl daemon-reload
+  systemctl enable xray-reality >/dev/null 2>&1 || true
+  systemctl restart xray-reality
+  sleep 2
+  if [[ "$(systemctl is-active xray-reality 2>/dev/null || true)" != active ]]; then
+    REALITY_FAIL=1
+    warn "Xray 未成功启动：journalctl -u xray-reality -n 50 查看"
+  else
+    log "Xray 已运行（REALITY 监听 TCP $REALITY_PORT）"
+  fi
+}
+
+reality_link() { # 拼接客户端 vless:// 链接
+  local dest="" sni="" host=""
+  IFS=$'\t' read -r dest sni < <(reality_dest_and_sni) || true
+  host="${DOMAIN:-$(public_ip)}"
+  printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&flow=xtls-rprx-vision#REALITY-%s' \
+    "$REALITY_UUID" "$host" "$REALITY_PORT" "$sni" "$REALITY_PUB" "$REALITY_SID" "$sni"
+}
+
 install_pkgs() {
   log "安装依赖（apt-get）……"
   local pkgs=(curl ca-certificates openssl certbot)
+  (( REALITY )) && pkgs+=(unzip)
   if (( INSTALL_WEB )); then
     pkgs+=(nginx python3-certbot-nginx)
   fi
@@ -775,6 +934,79 @@ write_placeholder_site() {
 EOF
 }
 
+
+nginx_content_block() { # 输出站点内容片段（http/tls 两种 vhost 复用）
+  # shellcheck disable=SC2016  # 这里的 $proxy_host/$remote_addr 是 nginx 变量，故意不展开
+  if [[ "$MASK_MODE" == "proxy" ]]; then
+    printf '    location / {\n        proxy_pass %s;\n        proxy_set_header Host $proxy_host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n' "$MASK_URL"
+    [[ "$MASK_URL" == https://* ]] && printf '        proxy_ssl_server_name on;\n'
+    printf '    }\n'
+  else
+    printf '    root %s;\n    index index.html;\n\n    location / {\n        try_files $uri $uri/ =404;\n    }\n' "$MASQ_DIR"
+  fi
+}
+
+nginx_reload() {
+  run nginx -t
+  if (( DRY_RUN )); then
+    log "[dry-run] 将要执行: systemctl reload/enable nginx"
+  elif systemctl is-active --quiet nginx; then
+    systemctl reload nginx
+    log "Nginx 已重载"
+  else
+    systemctl enable --now nginx
+    log "Nginx 已启动并设为开机自启"
+  fi
+}
+
+write_vhost_reality_bootstrap() { # REALITY 前置：80 只服务 ACME + 跳转
+  log "配置 Nginx（REALITY 前置阶段：80 仅 ACME/跳转）……"
+  mkdir -p "$ACME_ROOT" 2>/dev/null || true
+  apply_file "/etc/nginx/sites-available/$DOMAIN" 644 <<EOF
+# 由 $SCRIPT_NAME 生成（$DOMAIN）— REALITY 前置阶段
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $DOMAIN;
+
+    location /.well-known/acme-challenge/ { root $ACME_ROOT; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+EOF
+  run ln -sfn "/etc/nginx/sites-available/$DOMAIN" "/etc/nginx/sites-enabled/$DOMAIN"
+  nginx_reload
+}
+
+write_vhost_reality_tls() { # REALITY 回落站点：nginx 只监听本机 8443
+  local content=""
+  content="$(nginx_content_block)"
+  log "配置 Nginx（REALITY 回落站点：127.0.0.1:$NGX_TLS_PORT TLS）……"
+  apply_file "/etc/nginx/sites-available/$DOMAIN" 644 <<EOF
+# 由 $SCRIPT_NAME 生成（$DOMAIN）— REALITY 回落站点（Xray 443 → 本机 $NGX_TLS_PORT）
+server {
+    listen 80;
+    listen [::]:80;
+    server_name $DOMAIN;
+
+    location /.well-known/acme-challenge/ { root $ACME_ROOT; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+
+server {
+    listen 127.0.0.1:$NGX_TLS_PORT ssl;
+    server_name $DOMAIN;
+
+    ssl_certificate     /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+$content
+}
+EOF
+  run ln -sfn "/etc/nginx/sites-available/$DOMAIN" "/etc/nginx/sites-enabled/$DOMAIN"
+  nginx_reload
+}
+
 write_nginx_site() {
   log "配置 Nginx 站点（$DOMAIN）……"
   local ssl_directive=""
@@ -833,8 +1065,20 @@ issue_cert() {
   if (( INSTALL_HY2 )); then args+=(--deploy-hook "/usr/local/bin/hysteria2-cert-hook.sh"); fi
 
   if (( INSTALL_WEB )); then
-    run certbot --nginx -d "$DOMAIN" --redirect "${args[@]}" \
-      || die "证书签发失败（常见原因：DNS 未解析到本机 / 80 端口不通）。已装好的部分保留；修复后重跑本脚本即可"
+    if (( REALITY )); then
+      mkdir -p "$ACME_ROOT" 2>/dev/null || true
+      run certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" "${args[@]}" \
+        || die "证书签发失败（webroot 模式；检查 DNS 指向与 80 端口）。修复后重跑本脚本即可"
+      if (( ! DRY_RUN )) && [[ -f "/etc/letsencrypt/renewal/$DOMAIN.conf" ]] \
+         && grep -qE '^authenticator = nginx' "/etc/letsencrypt/renewal/$DOMAIN.conf"; then
+        log "续期方式的 authenticator 仍是 nginx，改为 webroot（需重签一次以写入续期配置）……"
+        run certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" --force-renewal "${args[@]}" \
+          || warn "webroot 重签失败：续期仍走 nginx，请手动执行 certbot renew --dry-run 检查"
+      fi
+    else
+      run certbot --nginx -d "$DOMAIN" --redirect "${args[@]}" \
+        || die "证书签发失败（常见原因：DNS 未解析到本机 / 80 端口不通）。已装好的部分保留；修复后重跑本脚本即可"
+    fi
   else
     run certbot certonly --standalone -d "$DOMAIN" "${args[@]}" \
       || die "证书签发失败（常见原因：DNS 未解析到本机 / 80 端口不通）。修复后重跑本脚本即可"
@@ -983,6 +1227,14 @@ tls:
   fi
   echo "  - 证书续期已自动化；可随时演练: certbot renew --dry-run"
   echo "  - 本脚本可重复运行；被覆盖的配置都会先备份为 *.bak.<时间戳>"
+  if (( REALITY )); then
+    echo "  - REALITY(备用): VLESS+Vision 走 TCP $REALITY_PORT，nginx 在本机 $NGX_TLS_PORT 承接伪装"
+    if (( DRY_RUN )); then
+      echo "    （dry-run：正式执行时生成 vless:// 客户端链接）"
+    elif [[ -n "$REALITY_PUB" ]]; then
+      echo "    $(reality_link)"
+    fi
+  fi
   echo "  - 随时查看节点状态: bash $SCRIPT_NAME --check（只读；退出码 0=健康/1=未安装/2=异常）"
   echo
 }
@@ -996,6 +1248,8 @@ main() {
       --redeploy) REDEPLOY_OK=1 ;;
       --optimize) NET_TUNE=1; NET_TUNE_SET=1 ;;
       --no-optimize) NET_TUNE=0; NET_TUNE_SET=1 ;;
+      --reality) REALITY=1; REALITY_SET=1 ;;
+      --no-reality) REALITY=0; REALITY_SET=1 ;;
       --check|--status) CHECK_ONLY=1 ;;
       --help|-h) usage; exit 0 ;;
       *) die "未知参数: $1（用 --help 查看用法）" ;;
@@ -1040,6 +1294,14 @@ main() {
       NET_TUNE=0
     fi
   fi
+  if (( REALITY_SET == 0 )); then
+    echo
+    if confirm "是否同时启用 VLESS + REALITY（占用 TCP 443，UDP 被封的网络也能用；Nginx 会退到本机 $NGX_TLS_PORT 承接伪装页）？" n; then
+      REALITY=1
+    else
+      REALITY=0
+    fi
+  fi
   if (( INSTALL_WEB )); then
     ask_masq
   elif (( INSTALL_HY2 )); then
@@ -1075,16 +1337,40 @@ main() {
     install_hy2
     write_cert_hook
   fi
+  if (( REALITY )); then
+    install_xray
+    gen_reality_keys
+    # 升级场景：旧 Xray 可能占着 nginx 要用的本地端口，先停掉，稍后按新拓扑重启
+    if [[ "$(systemctl is-active xray-reality 2>/dev/null || true)" == active ]]; then
+      if (( DRY_RUN )); then
+        log "[dry-run] 将要执行: systemctl stop xray-reality（释放端口）"
+      else
+        log "停止现有 Xray 以释放端口（稍后按新拓扑重启）"
+        systemctl stop xray-reality || true
+      fi
+    fi
+  fi
   if (( INSTALL_WEB )); then
     if [[ "$MASK_MODE" == "file" ]]; then write_placeholder_site; fi
-    write_nginx_site
+    if (( REALITY )); then write_vhost_reality_bootstrap; else write_nginx_site; fi
   fi
   issue_cert
+  if (( REALITY )) && (( INSTALL_WEB )); then
+    write_vhost_reality_tls
+  fi
+  if (( REALITY )); then
+    write_xray_unit
+    write_xray_config
+    enable_xray
+  fi
   if (( INSTALL_HY2 )); then
     write_hy2_config
     enable_hy2
   fi
   print_summary
+  if (( REALITY_FAIL )); then
+    die "Xray（REALITY）未成功运行：journalctl -u xray-reality -n 50 查看；修复后重跑本脚本"
+  fi
   if (( HY2_START_FAIL )); then
     die "有需要人工处理的问题：Hysteria2 未成功运行（见上方 WARN 及 journalctl 输出）"
   fi
