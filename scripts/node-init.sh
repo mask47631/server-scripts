@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.4.1 · 作者：脚本编写1号
+# VERSION: 0.4.2 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -17,13 +17,14 @@
 # 0.3.0 变更：新增网络优化选项 --optimize / --no-optimize（BBR + UDP 大缓冲 + 文件描述符），交互式默认询问；--check 增加「优化」状态行
 # 0.4.0 变更：新增 --with-reality（VLESS+Vision+REALITY 占 TCP 443，Nginx 退到本机 8443 承接伪装页，certbot 改 webroot 续期）；--check/收尾输出增加 REALITY 状态与 vless:// 链接
 # 0.4.1 变更：新增 Clash/Mihomo 客户端配置输出（/root/mihomo.yaml，含 hy2 + reality 两个节点）
+# 0.4.2 变更：Clash 配置增加客户端兼容性提示（个别 mihomo 版本 REALITY 握手失败时改用 sing-box/Xray 内核）
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.4.1"
+SCRIPT_VERSION="0.4.2"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR

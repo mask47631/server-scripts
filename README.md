@@ -115,6 +115,25 @@ vless://<uuid>@你的域名:443?encryption=none&security=reality&sni=你的域�
 
 重跑不会更换 uuid / 私钥 / shortId，已发出的链接继续有效。
 
+### 8. Clash / Mihomo 客户端配置
+
+脚本执行结束会额外生成一份可直接使用的客户端配置：
+
+```
+/root/mihomo.yaml
+```
+
+内容包含当前已部署的全部节点（`HY2-<域名>` 与 `REALITY-<域名>`，两者都在时自动组成 `PROXY` 选择组），`mixed-port: 7890`，局域网直连规则。需要 **mihomo / Clash.Meta 内核**（Clash 原版不支持 hysteria2 与 vless-reality）。
+
+```bash
+# 拷到本地后用 mihomo 内核客户端加载（Clash Verge Rev / Mihomo Party / OpenClash 等）
+scp root@你的服务器:/root/mihomo.yaml ./mihomo.yaml
+```
+
+重跑脚本会覆盖这个文件，但节点凭据不变（uuid/私钥/shortId/密码都沿用），已导入的客户端不用改。
+
+> 已知兼容性：REALITY 节点在服务端用 Xray 客户端验证通过；个别 mihomo 版本加载后可能报 `REALITY authentication failed`。遇到这种情况用 sing-box / Xray 内核的客户端（或直接用上面的 `vless://` 链接），Hysteria2 节点不受影响。
+
 ### 注意事项
 
 - 需要 root（`--check`、`--dry-run` 除外）；目标系统 Debian / Ubuntu + systemd。
