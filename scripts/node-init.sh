@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.7 · 作者：脚本编写1号
+# VERSION: 0.5.8 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -29,13 +29,14 @@
 # 0.5.5 变更：签发前增加本机 ACME 自检（80 是否真能返回挑战文件）；失败提示改为可执行的排查清单
 # 0.5.6 变更：新增 --dns-cf（Cloudflare DNS-01 签发），80 端口不可用/域名托管在 Cloudflare 时可用；Token 存 /etc/letsencrypt/cloudflare.ini(600)
 # 0.5.7 变更：修两处竞态——ACME 探针重试（nginx reload 异步）、Xray 启动检查等 systemd 自动重启（最多 16s），避免误判失败
+# 0.5.8 变更：apt 增加 DPkg::Lock::Timeout=180（等 unattended-upgrades 释放锁），失败提示区分锁占用与 EOL
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.7"
+SCRIPT_VERSION="0.5.8"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -982,10 +983,10 @@ install_pkgs() {
   if (( DRY_RUN )); then
     log "[dry-run] 将要执行: apt-get update -qq"
     log "[dry-run] 将要执行: apt-get install -y -qq ${pkgs[*]}"
-  elif ! env DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+  elif ! env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq; then
     die "apt-get update 失败。若本机发行版较老（如 Debian 11 / Ubuntu 20.04 等已 EOL 版本），官方源可能已清理旧包——请将软件源切换到 archive.debian.org（Debian）或 old-releases.ubuntu.com（Ubuntu）后重跑本脚本"
-  elif ! env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"; then
-    die "依赖安装失败（详见上方 apt 输出）。若报 404 或包已被移除：多半是系统版本已 EOL，请改用 archive 源后重跑本脚本"
+  elif ! env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq "${pkgs[@]}"; then
+    die "依赖安装失败（详见上方 apt 输出）。常见两种情况：① 报 dpkg 锁被占用（unattended-upgrades 正在后台更新）——等几分钟重跑即可；② 报 404/包已被移除——多半是系统版本已 EOL，请改用 archive.debian.org / old-releases.ubuntu.com 源后重跑"
   fi
   if (( INSTALL_WEB == 0 )); then
     log "（未选伪装网页：证书将使用 certbot standalone 模式签发）"
