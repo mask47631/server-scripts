@@ -58,6 +58,7 @@ sudo bash node-init.sh --redeploy --yes   # 明确覆盖重装（原文件先备
 | `--reality` | 同时启用 VLESS + REALITY（占 TCP 443，nginx 退到本机 8443） |
 | `--no-reality` | 不启用 REALITY（默认） |
 | `--show-secret` | 配合 `--check`：输出含明文密码的完整链接（默认脱敏） |
+| `--dns-cf` | 用 Cloudflare DNS-01 签发证书（80 端口不通、或域名托管在 Cloudflare 时用） |
 | `--help` | 显示帮助 |
 
 ### 6. 网络优化（`--optimize`）

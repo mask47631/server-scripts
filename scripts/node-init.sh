@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.5 · 作者：脚本编写1号
+# VERSION: 0.5.6 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -27,13 +27,14 @@
 # 0.5.3 变更：REALITY 单独部署不再强制签证书；--no-optimize/--no-reality 优先于菜单；--show-secret 写入帮助；--check 不再对纯 REALITY 误报证书缺失
 # 0.5.4 变更：--check 在 REALITY 模式下增加 8443 回落站点监听检查
 # 0.5.5 变更：签发前增加本机 ACME 自检（80 是否真能返回挑战文件）；失败提示改为可执行的排查清单
+# 0.5.6 变更：新增 --dns-cf（Cloudflare DNS-01 签发），80 端口不可用/域名托管在 Cloudflare 时可用；Token 存 /etc/letsencrypt/cloudflare.ini(600)
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.5"
+SCRIPT_VERSION="0.5.6"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -72,6 +73,8 @@ CERT_OK=0
 HY2_START_FAIL=0
 CHECK_ONLY=0
 SHOW_SECRET=0         # --check 默认对密码脱敏，加此开关才输出完整客户端链接
+CERT_MODE="http"      # http=HTTP-01（webroot/nginx/standalone） / dns-cf=Cloudflare DNS-01
+CF_CRED="/etc/letsencrypt/cloudflare.ini"
 REDEPLOY_OK=0
 STATE_FILE="/var/lib/node-init/state.json"
 readonly STATE_FILE
@@ -101,6 +104,8 @@ usage() {
   --reality   同时启用 VLESS+Reality（占 TCP 443，Nginx 退到本机 8443 承接伪装页）
   --no-reality  不启用 Reality（默认）
   --show-secret  配合 --check 使用：输出含明文密码的完整客户端链接（默认脱敏）
+  --dns-cf      用 Cloudflare DNS-01 签发证书（80 不通、或域名托管在 Cloudflare 时用；
+                会提示输入 API Token，存 /etc/letsencrypt/cloudflare.ini 权限 600）
   --check     只读状态检查（别名 --status）：不写任何文件、无需 root，适合 cron/监控；
               报告安装痕迹、组件版本、服务状态、端口监听、证书有效期、配置摘要（密码脱敏）、
               上次执行结果。退出码：0=已安装且健康  1=未安装  2=已安装但存在异常
@@ -963,6 +968,7 @@ install_pkgs() {
   log "安装依赖（apt-get）……"
   local pkgs=(curl ca-certificates openssl certbot)
   (( REALITY )) && pkgs+=(unzip)
+  [[ "$CERT_MODE" == "dns-cf" ]] && pkgs+=(python3-certbot-dns-cloudflare)
   if (( INSTALL_WEB )); then
     pkgs+=(nginx python3-certbot-nginx)
   fi
@@ -1197,12 +1203,35 @@ issue_cert() {
   if [[ -n "$EMAIL" ]]; then args+=(--email "$EMAIL"); else args+=(--register-unsafely-without-email); fi
   if (( INSTALL_HY2 )); then args+=(--deploy-hook "/usr/local/bin/hysteria2-cert-hook.sh"); fi
 
-  if (( ! INSTALL_WEB && ! INSTALL_HY2 )); then
+  if [[ "$CERT_MODE" = "dns-cf" ]]; then
+    if (( DRY_RUN )); then
+      log "[dry-run] 将用 DNS-01（Cloudflare）签发 $DOMAIN（凭据 $CF_CRED，无需 80 端口）"
+    else
+      if [[ ! -s "$CF_CRED" ]]; then
+        local tok="" oldmask=""
+        echo
+        echo "  需要一个 Cloudflare API Token：My Profile → API Tokens → Create Token"
+        echo "  权限：Zone → DNS → Edit，Zone Resources 选择包含该域名的账户/区域"
+        read -r -s -p "  粘贴 Token（输入不回显）: " tok || die "输入被中断"
+        echo
+        [[ -n "$tok" ]] || die "Token 为空，已取消"
+        oldmask="$(umask)"; umask 077
+        mkdir -p /etc/letsencrypt
+        printf 'dns_cloudflare_api_token=%s\n' "$tok" > "$CF_CRED"
+        umask "$oldmask"
+        chmod 600 "$CF_CRED"
+        unset tok
+        log "已保存 Cloudflare 凭据: $CF_CRED（600）"
+      fi
+      run certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CF_CRED" \
+        --dns-cloudflare-propagation-seconds 30 -d "$DOMAIN" "${args[@]}" \
+        || die "DNS-01 签发失败：确认 Token 有该域名的 Zone.DNS:Edit 权限、该域名确实在同一 Cloudflare 账号下、且 NS 已托管到 Cloudflare"
+    fi
+  elif (( ! INSTALL_WEB && ! INSTALL_HY2 )); then
     log "仅部署 REALITY：它借用目标站点的证书，无需为本机域名签发证书，跳过 certbot"
     CERT_OK=0
     return 0
-  fi
-  if (( INSTALL_WEB )); then
+  elif (( INSTALL_WEB )); then
     if (( REALITY )); then
       (( DRY_RUN )) || mkdir -p "$ACME_ROOT" 2>/dev/null || true
       if (( ! DRY_RUN )) && command -v curl >/dev/null 2>&1; then
@@ -1499,6 +1528,7 @@ main() {
       --no-reality) REALITY=0; REALITY_LOCK=1 ;;
       --check|--status) CHECK_ONLY=1 ;;
       --show-secret) SHOW_SECRET=1 ;;
+      --dns-cf) CERT_MODE="dns-cf" ;;
       --help|-h) usage; exit 0 ;;
       *) die "未知参数: $1（用 --help 查看用法）" ;;
     esac
