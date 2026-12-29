@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 #
 # NAME:  node-init.sh — 节点服务器初始化（Hysteria2 + 伪装网页 + 自动 SSL）
-# USAGE: ./node-init.sh [--dry-run] [--yes] [--help]
+# USAGE: ./node-init.sh [--dry-run] [--yes] [--check] [--help]
 # NOTE:  目标系统：Debian / Ubuntu（需 root、需 systemd）。
 #        交互式选择：Hysteria2 / 伪装网页（转发链接 或 自备文件）；
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.1.1 · 作者：脚本编写1号
+# VERSION: 0.2.0 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
+# 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.1.1"
+SCRIPT_VERSION="0.2.0"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -34,6 +35,10 @@ HY_PASSWORD=""
 HY2_UNIT="hysteria-server.service"
 CERT_OK=0
 HY2_START_FAIL=0
+CHECK_ONLY=0
+STATE_FILE="/var/lib/node-init/state.json"
+readonly STATE_FILE
+STATE_ARMED=0
 
 # ---------- 颜色与日志 ----------
 if [[ -t 1 ]]; then
@@ -53,6 +58,9 @@ usage() {
 选项:
   --dry-run   演练模式：只打印将执行的操作，不做任何更改（无需 root 也可预览）
   --yes, -y   跳过执行前确认（用于自动化；建议先 --dry-run）
+  --check     只读状态检查（别名 --status）：不写任何文件、无需 root，适合 cron/监控；
+              报告安装痕迹、组件版本、服务状态、端口监听、证书有效期、配置摘要（密码脱敏）、
+              上次执行结果。退出码：0=已安装且健康  1=未安装  2=已安装但存在异常
   --help, -h  显示本帮助
 
 说明:
@@ -66,6 +74,7 @@ usage() {
 示例:
   ./node-init.sh              # 交互式安装
   ./node-init.sh --dry-run    # 先演练一遍看计划
+  ./node-init.sh --check      # 只读查看当前节点状态（监控可用；退出码见上）
 EOF
 }
 
@@ -198,6 +207,366 @@ port_checks() {
   fi
 }
 
+# ---------- 状态文件与只读状态检查（--check） ----------
+state_get() { # 从状态文件读一个键（自产自用极简 JSON，值均为字符串；无 jq 依赖）
+  local v=""
+  [[ -f "$STATE_FILE" ]] || { printf '%s' ""; return 0; }
+  v="$(awk -F'"' -v k="$1" '$2 == k { print $4; exit }' "$STATE_FILE" 2>/dev/null || true)"
+  printf '%s' "$v"
+}
+
+state_write() { # $1=success|failed  $2=退出码；尽力而为，绝不因写状态失败而中断主流程
+  local result="$1" code="$2" now="" old_installed="" old_ver=""
+  local old_domain="" old_mode="" dom="" mode="" tmp=""
+  mkdir -p "${STATE_FILE%/*}" 2>/dev/null || true
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  old_installed="$(state_get installed_at)"
+  old_ver="$(state_get installed_version)"
+  old_domain="$(state_get domain)"
+  old_mode="$(state_get masq_mode)"
+  dom="${DOMAIN:-$old_domain}"
+  mode="${MASK_MODE:-$old_mode}"
+  if [[ "$result" == "success" && -z "$old_installed" ]]; then
+    old_installed="$now"
+    old_ver="$SCRIPT_VERSION"
+  fi
+  tmp="$STATE_FILE.tmp.$$"
+  {
+    printf '{\n'
+    printf '  "installed_at": "%s",\n' "$old_installed"
+    printf '  "installed_version": "%s",\n' "$old_ver"
+    printf '  "last_run_at": "%s",\n' "$now"
+    printf '  "last_run_version": "%s",\n' "$SCRIPT_VERSION"
+    printf '  "last_run_result": "%s",\n' "$result"
+    printf '  "last_run_exit": "%s",\n' "$code"
+    printf '  "domain": "%s",\n' "$dom"
+    printf '  "masq_mode": "%s"\n' "$mode"
+    printf '}\n'
+  } >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  mv -f "$tmp" "$STATE_FILE" 2>/dev/null || true
+  return 0
+}
+
+on_exit() { # 退出时记录执行结果（--check / --dry-run 不适用）
+  local rc=$?
+  if (( STATE_ARMED )) && (( ! DRY_RUN )) && (( ! CHECK_ONLY )); then
+    if (( rc == 0 )); then
+      state_write success 0 || true
+    else
+      state_write failed "$rc" || true
+    fi
+  fi
+  return 0
+}
+
+state_arm() { # 正式执行前启用退出记录（只记录真正进入执行阶段的运行）
+  STATE_ARMED=1
+  trap on_exit EXIT
+}
+
+detect_domain() { # 只读：探测已装域名（状态文件 → Hysteria 证书 SAN → 带标记站点 → 唯一 LE 目录）
+  local d="" f="" b="" n=0 only="" san=""
+  d="$(state_get domain)"
+  if [[ -z "$d" && -f /etc/hysteria/certs/fullchain.pem ]] && command -v openssl >/dev/null 2>&1; then
+    san="$(openssl x509 -in /etc/hysteria/certs/fullchain.pem -noout -text 2>/dev/null || true)"
+    if [[ "$san" =~ DNS:([A-Za-z0-9._-]+) ]]; then d="${BASH_REMATCH[1]}"; fi
+  fi
+  if [[ -z "$d" && -d /etc/nginx/sites-available ]]; then
+    for f in /etc/nginx/sites-available/*; do
+      [[ -f "$f" ]] || continue
+      if grep -qF "由 $SCRIPT_NAME 生成" "$f" 2>/dev/null; then
+        b="${f##*/}"; d="$b"; break
+      fi
+    done
+  fi
+  if [[ -z "$d" && -d /etc/letsencrypt/live ]]; then
+    for f in /etc/letsencrypt/live/*/; do
+      [[ -d "$f" ]] || continue
+      b="${f%/}"; b="${b##*/}"
+      if [[ "$b" != "README" ]]; then n=$((n+1)); only="$b"; fi
+    done
+    if (( n == 1 )); then d="$only"; fi
+  fi
+  printf '%s' "$d"
+}
+
+config_password() { # 只读：读取现有 auth 密码（沿用 + 脱敏展示共用）
+  local p=""
+  [[ -f /etc/hysteria/config.yaml ]] || { printf '%s' ""; return 0; }
+  p="$(awk 'match($0, /^[[:space:]]*password:[[:space:]]*/) {v = substr($0, RLENGTH + 1); sub(/[[:space:]]+$/, "", v); print v; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)"
+  printf '%s' "$p"
+}
+
+config_masq_mode() { # 只读：伪装模式（proxy/file）
+  local m=""
+  [[ -f /etc/hysteria/config.yaml ]] || { printf '%s' ""; return 0; }
+  m="$(awk '/^[[:space:]]*type:[[:space:]]*(proxy|file)[[:space:]]*$/{print $2; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)"
+  printf '%s' "$m"
+}
+
+config_masq_target() { # 只读：伪装目标（proxy→url / file→dir）
+  local t="" m=""
+  m="$(config_masq_mode)"
+  [[ -n "$m" ]] || { printf '%s' ""; return 0; }
+  case "$m" in
+    proxy) t="$(awk '/^[[:space:]]*url:[[:space:]]*/{sub(/^[[:space:]]*url:[[:space:]]*/, "", $0); sub(/[[:space:]]+$/, "", $0); print; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)" ;;
+    file)  t="$(awk '/^[[:space:]]*dir:[[:space:]]*/{sub(/^[[:space:]]*dir:[[:space:]]*/, "", $0); sub(/[[:space:]]+$/, "", $0); print; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)" ;;
+  esac
+  printf '%s' "$t"
+}
+
+config_port() { # 只读：Hysteria2 监听端口（listen: :443 → 443）
+  local p=""
+  [[ -f /etc/hysteria/config.yaml ]] || { printf '%s' ""; return 0; }
+  p="$(awk '/^[[:space:]]*listen:/{gsub(/[^0-9]/, ""); print; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)"
+  printf '%s' "$p"
+}
+
+port_show() { # $1=tcp|udp  $2=端口 → 监听状态文本（只读；无 ss 时降级）
+  local proto="$1" port="$2" flag="" out="" hit="" who=""
+  command -v ss >/dev/null 2>&1 || { printf '无法检测（缺 ss）'; return 0; }
+  case "$proto" in
+    tcp) flag="-ltnp" ;;
+    udp) flag="-lunp" ;;
+    *)   printf '无法检测'; return 0 ;;
+  esac
+  out="$(ss -H "$flag" 2>/dev/null || true)"
+  # 选行：地址列常规在 $4；带 Netid 列（如多协议 -tulnp）时在 $5——双候选，兼容两种布局
+  hit="$(printf '%s\n' "$out" | awk -v p=":$port" '$4 ~ p "$" {print; exit} $5 ~ p "$" {print; exit}' || true)"
+  [[ -n "$hit" ]] || { printf '无'; return 0; }
+  who="$(printf '%s\n' "$hit" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' || true)"
+  if [[ -n "$who" ]]; then printf '监听中（%s）' "$who"; else printf '监听中（进程名需 root 权限显示）'; fi
+}
+
+run_check() { # --check：只读状态报告；退出码 0=健康 1=未安装 2=异常
+  local installed=0 issues=0 sysd=0
+  local u="" st="" en="" hy2_st="" ngx_st="" cb_st=""
+  local dom="" mode="" target="" pass="" masked=""
+  local hp="" u443="" t443="" t80=""
+  local end="" end_ts="" now_ts="" days=""
+  local res="" at="" ver="" iat="" ec=""
+
+  if command -v systemctl >/dev/null 2>&1; then sysd=1; fi
+
+  echo "════════════ $SCRIPT_NAME 状态检查（只读模式，不写任何文件）════════════"
+  echo "脚本版本: $SCRIPT_VERSION    时间: $(date '+%F %T')"
+
+  echo
+  echo "[安装痕迹]"
+  if [[ -f /etc/hysteria/config.yaml ]]; then
+    echo "  ✓ /etc/hysteria/config.yaml（Hysteria2 配置）"; installed=1
+  else
+    echo "  ✗ /etc/hysteria/config.yaml 不存在"
+  fi
+  if [[ -f /usr/local/bin/hysteria ]]; then
+    echo "  ✓ /usr/local/bin/hysteria（二进制）"; installed=1
+  else
+    echo "  ✗ /usr/local/bin/hysteria 不存在"
+  fi
+  if (( sysd )); then
+    if [[ "$(systemctl list-unit-files 'hysteria*' --no-legend 2>/dev/null || true)" == *hysteria* ]]; then
+      echo "  ✓ $HY2_UNIT（systemd unit）"; installed=1
+    else
+      echo "  ✗ $HY2_UNIT 未注册"
+    fi
+  else
+    echo "  - systemd 不可用，跳过服务单元检测"
+  fi
+  if [[ -f "$STATE_FILE" ]]; then
+    echo "  ✓ $STATE_FILE（上次执行记录）"; installed=1
+  else
+    echo "  ✗ $STATE_FILE（状态文件，尚未产生）"
+  fi
+  dom="$(detect_domain)"
+  if [[ -n "$dom" ]]; then
+    if [[ -e "/etc/letsencrypt/live/$dom" ]]; then
+      echo "  ✓ /etc/letsencrypt/live/$dom（证书目录）"; installed=1
+    else
+      echo "  ✗ /etc/letsencrypt/live/$dom 不存在"
+    fi
+    if [[ -e "/etc/nginx/sites-available/$dom" ]]; then
+      echo "  ✓ /etc/nginx/sites-available/$dom（Nginx 站点）"; installed=1
+    else
+      echo "  ✗ /etc/nginx/sites-available/$dom 不存在"
+    fi
+  else
+    echo "  - 未发现域名痕迹（证书 / 站点 / 状态文件均无）"
+  fi
+  if [[ -d "$MASQ_DIR" ]]; then
+    echo "  ✓ $MASQ_DIR（自备文件目录）"
+  else
+    echo "  - $MASQ_DIR 不存在（未使用 file 模式）"
+  fi
+
+  echo
+  echo "[组件]"
+  if command -v hysteria >/dev/null 2>&1; then
+    u="$(hysteria version 2>&1 | awk '/^[[:space:]]*[Vv]ersion:/{print $2; exit}' || true)"
+    echo "  hysteria: ${u:-已安装（版本行解析失败）}"
+  elif [[ -x /usr/local/bin/hysteria ]]; then
+    u="$(/usr/local/bin/hysteria version 2>&1 | awk '/^[[:space:]]*[Vv]ersion:/{print $2; exit}' || true)"
+    echo "  hysteria: ${u:-已安装（版本行解析失败）}"
+  else
+    echo "  hysteria: 未安装"
+  fi
+  if command -v nginx >/dev/null 2>&1; then
+    u="$(nginx -v 2>&1 || true)"
+    echo "  nginx: ${u:-已安装（版本输出为空）}"
+  else
+    echo "  nginx: 未安装"
+  fi
+  if command -v certbot >/dev/null 2>&1; then
+    u="$(certbot --version 2>&1 || true)"
+    echo "  certbot: ${u:-已安装（版本输出为空）}"
+  else
+    echo "  certbot: 未安装"
+  fi
+
+  echo
+  echo "[服务]"
+  if (( sysd )); then
+    for u in "$HY2_UNIT" nginx.service certbot.timer; do
+      if [[ "$(systemctl list-unit-files "$u" --no-legend 2>/dev/null || true)" != *"$u"* ]]; then
+        printf '  %-24s 未注册\n' "$u"
+        st=""; en=""
+      else
+        st="$(systemctl is-active "$u" 2>/dev/null || true)"
+        en="$(systemctl is-enabled "$u" 2>/dev/null || true)"
+        printf '  %-24s active=%-9s enabled=%s\n' "$u" "${st:-未知}" "${en:-未知}"
+      fi
+      case "$u" in
+        "$HY2_UNIT")    hy2_st="$st" ;;
+        nginx.service)  ngx_st="$st" ;;
+        certbot.timer)  cb_st="$st" ;;
+      esac
+    done
+    if [[ -f /etc/hysteria/config.yaml && -z "$hy2_st" ]]; then
+      issues=$((issues+1))
+      echo "      ✗ 异常：$HY2_UNIT 未注册（配置存在但服务单元缺失）"
+    fi
+    if [[ -n "$dom" && -e "/etc/nginx/sites-available/$dom" && -z "$ngx_st" ]]; then
+      issues=$((issues+1))
+      echo "      ✗ 异常：nginx.service 未注册（站点存在但服务单元缺失）"
+    fi
+    if [[ -n "$hy2_st" && "$hy2_st" != "active" ]]; then
+      issues=$((issues+1))
+      echo "      ✗ 异常：$HY2_UNIT 未运行（is-active=$hy2_st）；journalctl -u $HY2_UNIT -n 50 查看"
+    fi
+    if [[ -n "$ngx_st" && "$ngx_st" != "active" ]]; then
+      issues=$((issues+1))
+      echo "      ✗ 异常：nginx.service 未运行（is-active=$ngx_st）"
+    fi
+    if [[ -n "$cb_st" && "$cb_st" != "active" ]]; then
+      echo "      ⚠ 提示：certbot.timer 未运行（证书将不会自动续期，建议检查）"
+    fi
+  else
+    echo "  - 无 systemd：无法检测服务状态（降级）"
+  fi
+
+  echo
+  echo "[端口]"
+  hp="$(config_port)"; hp="${hp:-443}"
+  u443="$(port_show udp "$hp")"
+  t443="$(port_show tcp 443)"
+  t80="$(port_show tcp 80)"
+  echo "  $hp/udp: $u443"
+  echo "  443/tcp: $t443"
+  echo "  80/tcp : $t80"
+  if [[ "$hy2_st" == "active" && "$u443" == "无" ]]; then
+    issues=$((issues+1)); echo "      ✗ 异常：Hysteria2 正在运行，但 $hp/udp 无监听"
+  fi
+  if [[ "$ngx_st" == "active" && "$t443" == "无" ]]; then
+    issues=$((issues+1)); echo "      ✗ 异常：Nginx 正在运行，但 443/tcp 无监听"
+  fi
+
+  echo
+  echo "[证书]"
+  if [[ -n "$dom" && -f "/etc/letsencrypt/live/$dom/cert.pem" ]]; then
+    if command -v openssl >/dev/null 2>&1; then
+      end="$(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$dom/cert.pem" 2>/dev/null || true)"
+      end="${end#notAfter=}"
+      end_ts=""
+      if [[ -n "$end" ]]; then end_ts="$(date -d "$end" +%s 2>/dev/null || true)"; fi
+      now_ts="$(date +%s)"
+      if [[ "$end_ts" =~ ^[0-9]+$ ]]; then
+        days=$(( (end_ts - now_ts) / 86400 ))
+        echo "  域名: $dom"
+        echo "  到期: $end（剩余 $days 天）"
+        if (( days < 0 )); then
+          issues=$((issues+1)); echo "      ✗ 异常：证书已过期"
+        elif (( days < 7 )); then
+          issues=$((issues+1)); echo "      ✗ 异常：证书即将过期（剩余 < 7 天），且未见自动续期"
+        fi
+      else
+        echo "  域名: $dom    到期: $end（无法换算剩余天数）"
+      fi
+    else
+      echo "  域名: $dom    到期: 无法检测（缺 openssl）"
+    fi
+  elif [[ -n "$dom" ]]; then
+    issues=$((issues+1))
+    echo "  ✗ 异常：证书不存在（/etc/letsencrypt/live/$dom/cert.pem）"
+  else
+    echo "  - 未发现证书（未安装）"
+  fi
+
+  echo
+  echo "[配置摘要]"
+  if [[ -f /etc/hysteria/config.yaml ]]; then
+    mode="$(config_masq_mode)"
+    target="$(config_masq_target)"
+    pass="$(config_password)"
+    echo "  域名: ${dom:-未知}"
+    case "$mode" in
+      proxy) echo "  伪装模式: proxy（转发 -> $target）" ;;
+      file)  echo "  伪装模式: file（自备文件 -> $target）" ;;
+      *)     echo "  伪装模式: 未知（解析失败，请检查配置文件）" ;;
+    esac
+    if [[ -n "$pass" ]]; then
+      if (( ${#pass} > 4 )); then masked="${pass:0:4}…"; else masked="****"; fi
+      echo "  auth 密码: $masked（已脱敏，共 ${#pass} 位）"
+    else
+      echo "  auth 密码: 无法读取（请检查配置文件）"
+    fi
+  else
+    echo "  - 未安装，无配置可读"
+  fi
+
+  echo
+  echo "[上次执行]"
+  if [[ -f "$STATE_FILE" ]]; then
+    res="$(state_get last_run_result)"
+    at="$(state_get last_run_at)"
+    ver="$(state_get last_run_version)"
+    iat="$(state_get installed_at)"
+    ec="$(state_get last_run_exit)"
+    if [[ "$res" == "success" ]]; then
+      echo "  结果: 成功（exit ${ec:-0}）"
+    elif [[ -n "$res" ]]; then
+      echo "  结果: 失败（exit ${ec:-?}）"
+    else
+      echo "  结果: 未知（状态文件缺字段）"
+    fi
+    echo "  最近执行: ${at:-未知}（脚本 v${ver:-未知}）"
+    echo "  首次安装: ${iat:-未成功安装过}"
+  else
+    echo "  - 无状态文件（尚无 v0.2.0+ 的执行记录；旧版本安装不会有此文件）"
+  fi
+
+  echo
+  if (( ! installed )); then
+    echo "${C_BOLD}结论: 未检测到安装痕迹 —— 本机尚未执行过 $SCRIPT_NAME${C_END}"
+    echo "提示: 执行 bash $SCRIPT_NAME 开始安装（--dry-run 可先预览，不改动任何文件）。"
+    exit 1
+  fi
+  if (( issues > 0 )); then
+    echo "${C_BOLD}结论: 已安装，但存在 ${issues} 项异常（见上方 ✗ 标记）${C_END}"
+    exit 2
+  fi
+  echo "${C_BOLD}结论: 已安装且健康${C_END}"
+  exit 0
+}
+
 # ---------- 交互问答 ----------
 ask_menu() {
   echo
@@ -265,6 +634,39 @@ show_plan() {
   fi
   echo
   echo "${C_BOLD}=== 执行计划 ===${C_END}"
+
+  # -- 只读：已安装检测（让执行者一眼看到不会误伤）--
+  local det_dom="" det_mode="" det_res="" det_ver="" det_at=""
+  det_dom="$(detect_domain)"
+  if [[ -f /etc/hysteria/config.yaml || -n "$det_dom" ]]; then
+    det_mode="$(config_masq_mode)"
+    det_res="$(state_get last_run_result)"
+    det_ver="$(state_get last_run_version)"
+    det_at="$(state_get last_run_at)"
+    if [[ -n "$det_res" ]]; then
+      echo "  ${C_BOLD}检测到已安装（域名 ${det_dom:-未知} / 模式 ${det_mode:-未知} / 上次 ${det_res} v${det_ver:-?} @ ${det_at:-未知}），将执行增量修复。${C_END}"
+    else
+      echo "  ${C_BOLD}检测到已安装（域名 ${det_dom:-未知} / 模式 ${det_mode:-未知} / 无执行记录<可能为旧版安装>），将执行增量修复。${C_END}"
+    fi
+    echo "  ${C_BOLD}本次将改动:${C_END}"
+    if (( INSTALL_HY2 )); then
+      echo "    - 重写 Hysteria2 配置与续期钩子（先备份；auth 密码沿用现有，不失效已发链接）"
+    fi
+    if (( INSTALL_WEB )); then
+      echo "    - 重写 Nginx 站点配置（先备份；file 模式补齐占位页）"
+    fi
+    echo "    - 证书: 未临期则不重签；缺失或临期才重新签发；自动续期保持启用"
+    echo "  ${C_BOLD}保持不变:${C_END}"
+    if (( INSTALL_HY2 )); then
+      echo "    - auth 密码沿用现有（已发出的客户端链接不失效）"
+    fi
+    echo "    - $MASQ_DIR 内的自备页面文件"
+    echo "    - 防火墙、SSH、其它已有站点（本脚本从不触碰）"
+    echo "  （被覆盖的文件均先备份为 *.bak.<时间戳>，可随时回滚）"
+  else
+    echo "  未检测到已安装 —— 将执行首次完整安装。"
+  fi
+
   if (( INSTALL_HY2 )); then
     echo "  - Hysteria2 : 官方安装脚本 + systemd 服务（$HY_PORT/UDP，TLS 用 $DOMAIN 证书）"
   fi
@@ -567,6 +969,7 @@ tls:
   fi
   echo "  - 证书续期已自动化；可随时演练: certbot renew --dry-run"
   echo "  - 本脚本可重复运行；被覆盖的配置都会先备份为 *.bak.<时间戳>"
+  echo "  - 随时查看节点状态: bash $SCRIPT_NAME --check（只读；退出码 0=健康/1=未安装/2=异常）"
   echo
 }
 
@@ -576,14 +979,19 @@ main() {
     case "$1" in
       --dry-run) DRY_RUN=1 ;;
       --yes|-y)  ASSUME_YES=1 ;;
+      --check|--status) CHECK_ONLY=1 ;;
       --help|-h) usage; exit 0 ;;
       *) die "未知参数: $1（用 --help 查看用法）" ;;
     esac
     shift
   done
 
+  if (( CHECK_ONLY )); then
+    run_check
+  fi
+
   echo "${C_BOLD}节点服务器初始化 — Hysteria2 + 伪装网页 + 自动 SSL${C_END}  (v$SCRIPT_VERSION)"
-  echo "（加 --dry-run 可先预览不改动；--help 查看帮助）"
+  echo "（--check 查看节点状态；--dry-run 预览改动；--help 查看帮助）"
   check_bash
   require_root
   check_os
@@ -608,12 +1016,10 @@ main() {
   if ! confirm "是否按以上计划开始执行？" y; then
     die "已取消，未做任何更改"
   fi
+  state_arm
 
   if (( INSTALL_HY2 )); then
-    HY_PASSWORD=""
-    if [[ -f /etc/hysteria/config.yaml ]]; then
-      HY_PASSWORD="$(awk 'match($0, /^[[:space:]]*password:[[:space:]]*/) {v = substr($0, RLENGTH + 1); sub(/[[:space:]]+$/, "", v); print v; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)"
-    fi
+    HY_PASSWORD="$(config_password)"
     if [[ -n "$HY_PASSWORD" ]]; then
       log "检测到已有 Hysteria2 配置：沿用原 auth 密码（重跑不会使你已发出的客户端链接失效）"
     else
