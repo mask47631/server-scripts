@@ -7,20 +7,21 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.2.4 · 作者：脚本编写1号
+# VERSION: 0.3.0 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
 # 0.2.2 变更：正式执行前若检测到本机已有部署，必须先确认「是否重新部署」（默认 N，拒绝则零改动退出）
 # 0.2.3 变更：裸跑时先检测并打印现状，再问是否重新部署（默认保持现状退出）；空选择提示改用 --check
 # 0.2.4 变更：状态输出压缩为 7 行摘要（服务/端口/证书/软件/上次/客户端链接），有 Hysteria2 时直接给出客户端连接链接
+# 0.3.0 变更：新增网络优化选项 --optimize / --no-optimize（BBR + UDP 大缓冲 + 文件描述符），交互式默认询问；--check 增加「优化」状态行
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.2.4"
+SCRIPT_VERSION="0.3.0"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -30,6 +31,8 @@ DRY_RUN=0
 ASSUME_YES=0
 INSTALL_HY2=0
 INSTALL_WEB=0
+NET_TUNE=0            # 网络优化（BBR/UDP 缓冲/文件描述符）
+NET_TUNE_SET=0        # 是否已由 --optimize/--no-optimize 显式指定
 MASK_MODE=""          # proxy=转发链接 / file=自备文件
 MASK_URL=""
 DOMAIN=""
@@ -64,6 +67,8 @@ usage() {
   --dry-run   演练模式：只打印将执行的操作，不做任何更改（无需 root 也可预览）
   --yes, -y   跳过执行前确认（用于自动化；建议先 --dry-run）
   --redeploy  已部署时允许非交互重新部署（与 --yes 同用时必须显式指定，防误覆盖）
+  --optimize  应用网络优化：BBR 拥塞控制 + UDP 大缓冲（25MB）+ 文件描述符上限
+  --no-optimize  跳过网络优化（默认交互式会询问）
   --check     只读状态检查（别名 --status）：不写任何文件、无需 root，适合 cron/监控；
               报告安装痕迹、组件版本、服务状态、端口监听、证书有效期、配置摘要（密码脱敏）、
               上次执行结果。退出码：0=已安装且健康  1=未安装  2=已安装但存在异常
@@ -358,6 +363,7 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
   local installed=0 issues=0 sysd=0
   local u="" st="" en="" hy2_st="" ngx_st="" cb_st="" svc=""
   local dom="" mode="" target="" pass="" masked="" hp="" hb=""
+  local cc="" qd="" rmax=""
   local raw_u443="" raw_t443="" sw="" rtext=""
   local end="" end_ts="" now_ts="" days=""
   local res="" at="" ver="" iat="" ec="" line=""
@@ -468,6 +474,18 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
     sw+="${sw:+ · }certbot $(certbot --version 2>&1 | awk '{print $2}')"
   fi
   [[ -n "$sw" ]] && echo "软件   $sw"
+
+  if command -v sysctl >/dev/null 2>&1; then
+    cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+    qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+    rmax="$(sysctl -n net.core.rmem_max 2>/dev/null || true)"
+    if [[ -n "$cc" ]]; then
+      echo "优化   ${cc}${qd:+/$qd}  rmem_max=${rmax:-?}"
+      if [[ "$cc" != bbr ]]; then
+        echo "  ⚠ 未启用 BBR：可用 --optimize 重跑，或手动 sysctl 开启"
+      fi
+    fi
+  fi
 
   if [[ -f "$STATE_FILE" ]]; then
     res="$(state_get last_run_result)"; at="$(state_get last_run_at)"
@@ -637,6 +655,45 @@ show_plan() {
 }
 
 # ---------- 安装步骤 ----------
+apply_net_tuning() { # 网络优化：BBR + UDP 大缓冲 + 文件描述符上限（可重复执行）
+  local conf="/etc/sysctl.d/99-node-init-net.conf"
+  local dropin="/etc/systemd/system/hysteria-server.service.d/limit.conf"
+  local cc="" qd="" rmax=""
+  log "应用网络优化（BBR + UDP 缓冲 + 文件描述符）……"
+  cat <<EOF | apply_file "$conf" 644
+# 由 node-init.sh 生成（$(date '+%F %T')）
+# BBR 拥塞控制：高丢包链路吞吐明显优于 cubic
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+# Hysteria2 需要的 UDP 收发大缓冲（官方建议 ≥ 16MB）
+net.core.rmem_max = 26214400
+net.core.wmem_max = 26214400
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+# 高并发排队与连接
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_fastopen = 3
+fs.file-max = 1048576
+EOF
+  if (( DRY_RUN )); then
+    log "[dry-run] 将写入 $dropin（hysteria-server 的 LimitNOFILE=1048576）"
+    log "[dry-run] 将执行: modprobe tcp_bbr && sysctl --system"
+    return 0
+  fi
+  mkdir -p "${dropin%/*}" 2>/dev/null || true
+  printf '[Service]\nLimitNOFILE=1048576\n' | apply_file "$dropin" 644
+  modprobe tcp_bbr 2>/dev/null || true
+  sysctl --system >/dev/null 2>&1 || warn "sysctl --system 有报错（个别条目可能不被当前内核支持，其余仍生效）"
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+  rmax="$(sysctl -n net.core.rmem_max 2>/dev/null || true)"
+  log "网络优化结果: 拥塞控制=${cc:-未知} 队列=${qd:-未知} rmem_max=${rmax:-未知}"
+  [[ "$cc" == bbr ]] || warn "BBR 未生效：内核可能未提供 tcp_bbr（不影响运行，仅少一项优化）"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  return 0
+}
+
 install_pkgs() {
   log "安装依赖（apt-get）……"
   local pkgs=(curl ca-certificates openssl certbot)
@@ -937,6 +994,8 @@ main() {
       --dry-run) DRY_RUN=1 ;;
       --yes|-y)  ASSUME_YES=1 ;;
       --redeploy) REDEPLOY_OK=1 ;;
+      --optimize) NET_TUNE=1; NET_TUNE_SET=1 ;;
+      --no-optimize) NET_TUNE=0; NET_TUNE_SET=1 ;;
       --check|--status) CHECK_ONLY=1 ;;
       --help|-h) usage; exit 0 ;;
       *) die "未知参数: $1（用 --help 查看用法）" ;;
@@ -973,6 +1032,14 @@ main() {
   fi
 
   ask_menu
+  if (( INSTALL_HY2 )) && (( NET_TUNE_SET == 0 )); then
+    echo
+    if confirm "是否应用网络优化（BBR 拥塞控制 + UDP 大缓冲 + 文件描述符上限，Hysteria2 建议开启）？" y; then
+      NET_TUNE=1
+    else
+      NET_TUNE=0
+    fi
+  fi
   if (( INSTALL_WEB )); then
     ask_masq
   elif (( INSTALL_HY2 )); then
@@ -1003,6 +1070,7 @@ main() {
   fi
 
   install_pkgs
+  if (( NET_TUNE )); then apply_net_tuning; fi
   if (( INSTALL_HY2 )); then
     install_hy2
     write_cert_hook

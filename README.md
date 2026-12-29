@@ -53,7 +53,35 @@ sudo bash node-init.sh --redeploy --yes   # 明确覆盖重装（原文件先备
 | `--dry-run` | 预演，不改任何文件 |
 | `--yes` / `-y` | 跳过执行前确认（已部署需配合 `--redeploy`） |
 | `--redeploy` | 允许在已部署的机器上非交互重装 |
+| `--optimize` | 应用网络优化（BBR + UDP 大缓冲 + 文件描述符） |
+| `--no-optimize` | 跳过网络优化（默认交互式会询问） |
 | `--help` | 显示帮助 |
+
+### 6. 网络优化（`--optimize`）
+
+```bash
+sudo bash node-init.sh --redeploy --yes --optimize   # 已部署的机器上补做优化
+```
+
+做三件事，全部可重复执行、原文件先备份：
+
+| 项目 | 内容 |
+|---|---|
+| 拥塞控制 | `net.ipv4.tcp_congestion_control=bbr`、`net.core.default_qdisc=fq`（高丢包链路吞吐明显好于 cubic） |
+| UDP 缓冲 | `rmem_max/wmem_max=26214400`（25MB）、`rmem_default/wmem_default=1048576`，Hysteria2 官方要求 ≥16MB |
+| 文件描述符 | `fs.file-max=1048576`、`somaxconn=8192`，并给 `hysteria-server` 加 `LimitNOFILE=1048576` |
+
+落盘位置：`/etc/sysctl.d/99-node-init-net.conf` 与 `/etc/systemd/system/hysteria-server.service.d/limit.conf`。
+
+验证：
+
+```bash
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc net.core.rmem_max
+systemctl show hysteria-server -p LimitNOFILE      # 应为 1048576
+bash node-init.sh --check                          # 会有一行「优化   bbr/fq  rmem_max=26214400」
+```
+
+不想要就别加 `--optimize`；交互式安装时脚本会问一次（默认 Y），也可以用 `--no-optimize` 明确跳过。
 
 ### 注意事项
 
