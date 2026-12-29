@@ -7,17 +7,18 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.2.1 · 作者：脚本编写1号
+# VERSION: 0.2.2 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
+# 0.2.2 变更：正式执行前若检测到本机已有部署，必须先确认「是否重新部署」（默认 N，拒绝则零改动退出）
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.2.1"
+SCRIPT_VERSION="0.2.2"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -37,6 +38,7 @@ HY2_UNIT="hysteria-server.service"
 CERT_OK=0
 HY2_START_FAIL=0
 CHECK_ONLY=0
+REDEPLOY_OK=0
 STATE_FILE="/var/lib/node-init/state.json"
 readonly STATE_FILE
 STATE_ARMED=0
@@ -59,6 +61,7 @@ usage() {
 选项:
   --dry-run   演练模式：只打印将执行的操作，不做任何更改（无需 root 也可预览）
   --yes, -y   跳过执行前确认（用于自动化；建议先 --dry-run）
+  --redeploy  已部署时允许非交互重新部署（与 --yes 同用时必须显式指定，防误覆盖）
   --check     只读状态检查（别名 --status）：不写任何文件、无需 root，适合 cron/监控；
               报告安装痕迹、组件版本、服务状态、端口监听、证书有效期、配置摘要（密码脱敏）、
               上次执行结果。退出码：0=已安装且健康  1=未安装  2=已安装但存在异常
@@ -628,6 +631,17 @@ ask_port() {
   HY_PORT="$p"
 }
 
+is_deployed() { # 只读：本机是否已部署过（任一痕迹即视为已部署）
+  local d=""
+  [[ -f /etc/hysteria/config.yaml ]] && return 0
+  [[ -f /usr/local/bin/hysteria ]] && return 0
+  [[ -f "$STATE_FILE" ]] && return 0
+  d="$(detect_domain)"
+  [[ -n "$d" && -e "/etc/nginx/sites-available/$d" ]] && return 0
+  [[ -n "$d" && -d "/etc/letsencrypt/live/$d" ]] && return 0
+  return 1
+}
+
 show_plan() {
   local mask_desc="（未安装）"
   if (( INSTALL_WEB )); then
@@ -980,6 +994,7 @@ main() {
     case "$1" in
       --dry-run) DRY_RUN=1 ;;
       --yes|-y)  ASSUME_YES=1 ;;
+      --redeploy) REDEPLOY_OK=1 ;;
       --check|--status) CHECK_ONLY=1 ;;
       --help|-h) usage; exit 0 ;;
       *) die "未知参数: $1（用 --help 查看用法）" ;;
@@ -1014,7 +1029,21 @@ main() {
   port_checks
   show_plan
 
-  if ! confirm "是否按以上计划开始执行？" y; then
+  if (( DRY_RUN == 0 )) && is_deployed; then
+    if (( ASSUME_YES == 0 )); then
+      if ! confirm "检测到本机已有部署（见上方清单），是否重新部署（覆盖现有配置，旧文件先备份）？" n; then
+        log "已取消重新部署：现有部署保持不变，未做任何更改"
+        log "查看当前状态: bash $SCRIPT_NAME --check"
+        exit 0
+      fi
+    elif (( REDEPLOY_OK == 0 )); then
+      log "检测到本机已有部署：--yes 不会自动覆盖现有部署。"
+      log "确认要重新部署请显式加 --redeploy：bash $SCRIPT_NAME --redeploy --yes"
+      exit 1
+    else
+      log "检测到本机已有部署：已显式指定 --redeploy，继续重新部署"
+    fi
+  elif ! confirm "是否按以上计划开始执行？" y; then
     die "已取消，未做任何更改"
   fi
   state_arm
