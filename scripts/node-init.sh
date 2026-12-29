@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.3 · 作者：脚本编写1号
+# VERSION: 0.5.4 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -25,13 +25,14 @@
 # 0.5.1 变更：REALITY 并入组件菜单（3 选项 / all 全选），不再单独追问；计划与帮助同步
 # 0.5.2 变更：网络优化并入组件菜单（4 号选项 / all 全选），不再单独追问；执行计划展示优化项
 # 0.5.3 变更：REALITY 单独部署不再强制签证书；--no-optimize/--no-reality 优先于菜单；--show-secret 写入帮助；--check 不再对纯 REALITY 误报证书缺失
+# 0.5.4 变更：--check 在 REALITY 模式下增加 8443 回落站点监听检查
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.3"
+SCRIPT_VERSION="0.5.4"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -473,7 +474,16 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
 
   hp="$(config_port)"; hp="${hp:-443}"
   raw_u443="$(port_show udp "$hp")"; raw_t443="$(port_show tcp 443)"
-  echo "端口   ${hp}/udp=$(port_brief udp "$hp")  443/tcp=$(port_brief tcp 443)  80/tcp=$(port_brief tcp 80)"
+  local p8443=""
+  if [[ "$(systemctl is-enabled xray-reality 2>/dev/null || true)" == enabled ]]; then
+    p8443="$(port_brief tcp "$NGX_TLS_PORT")"
+    echo "端口   ${hp}/udp=$(port_brief udp "$hp")  443/tcp=$(port_brief tcp 443)  80/tcp=$(port_brief tcp 80)  ${NGX_TLS_PORT}/tcp=$p8443"
+    if [[ "$p8443" == "无" ]]; then
+      issues=$((issues+1)); echo "  ✗ REALITY 已启用但本机 $NGX_TLS_PORT 无监听（回落站点不可用）"
+    fi
+  else
+    echo "端口   ${hp}/udp=$(port_brief udp "$hp")  443/tcp=$(port_brief tcp 443)  80/tcp=$(port_brief tcp 80)"
+  fi
   if [[ "$hy2_st" == active && "$raw_u443" == "无" ]]; then
     issues=$((issues+1)); echo "  ✗ $HY2_UNIT 在跑但 $hp/udp 无监听"
   fi
