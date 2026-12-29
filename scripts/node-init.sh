@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.2 · 作者：脚本编写1号
+# VERSION: 0.5.3 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -24,13 +24,14 @@
 # 0.5.0 变更（代码审查修复）：证书未到期时补同步到 hysteria；REALITY→非REALITY 时停用 xray 释放 443；dry-run 不创建目录；file 模式不覆盖用户首页；UDP 自占用不再误报；已部署判定要求 installed_at；Xray 按架构下载并校验 SHA256；Xray 配置/私钥改 600；--check 默认脱敏（--show-secret 显示完整）；nginx -t 失败回滚备份；转发 URL 严格校验；systemd 检测用 /run/systemd/system；失败时恢复被停的 Xray
 # 0.5.1 变更：REALITY 并入组件菜单（3 选项 / all 全选），不再单独追问；计划与帮助同步
 # 0.5.2 变更：网络优化并入组件菜单（4 号选项 / all 全选），不再单独追问；执行计划展示优化项
+# 0.5.3 变更：REALITY 单独部署不再强制签证书；--no-optimize/--no-reality 优先于菜单；--show-secret 写入帮助；--check 不再对纯 REALITY 误报证书缺失
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.2"
+SCRIPT_VERSION="0.5.3"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -41,6 +42,8 @@ ASSUME_YES=0
 INSTALL_HY2=0
 INSTALL_WEB=0
 NET_TUNE=0            # 网络优化（BBR/UDP 缓冲/文件描述符）
+NET_TUNE_LOCK=0       # --no-optimize 显式关闭后，菜单里选 4 也不覆盖
+REALITY_LOCK=0        # --no-reality 显式关闭后，菜单里选 3 也不覆盖
 REALITY=0             # VLESS + Vision + REALITY（占用 TCP 443）
 REALITY_PORT=443
 REALITY_DEST="www.microsoft.com:443"   # 未装 nginx 时借用的真实站点
@@ -92,9 +95,10 @@ usage() {
   --yes, -y   跳过执行前确认（用于自动化；建议先 --dry-run）
   --redeploy  已部署时允许非交互重新部署（与 --yes 同用时必须显式指定，防误覆盖）
   --optimize  应用网络优化：BBR 拥塞控制 + UDP 大缓冲（25MB）+ 文件描述符上限
-  --no-optimize  跳过网络优化（默认交互式会询问）
+  --no-optimize  跳过网络优化（交互式可在组件菜单里选 4 开启）
   --reality   同时启用 VLESS+Reality（占 TCP 443，Nginx 退到本机 8443 承接伪装页）
   --no-reality  不启用 Reality（默认）
+  --show-secret  配合 --check 使用：输出含明文密码的完整客户端链接（默认脱敏）
   --check     只读状态检查（别名 --status）：不写任何文件、无需 root，适合 cron/监控；
               报告安装痕迹、组件版本、服务状态、端口监听、证书有效期、配置摘要（密码脱敏）、
               上次执行结果。退出码：0=已安装且健康  1=未安装  2=已安装但存在异常
@@ -497,7 +501,7 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
     else
       echo "证书   $dom 无法检测（缺 openssl）"
     fi
-  elif [[ -n "$dom" ]]; then
+  elif [[ -n "$dom" && ( -f /etc/hysteria/config.yaml || -e "/etc/nginx/sites-available/$dom" ) ]]; then
     issues=$((issues+1)); echo "  ✗ 证书缺失（/etc/letsencrypt/live/$dom/）"
   fi
 
@@ -592,9 +596,11 @@ ask_menu() {
     case "$it" in
       1) INSTALL_HY2=1 ;;
       2) INSTALL_WEB=1 ;;
-      3) REALITY=1 ;;
-      4) NET_TUNE=1 ;;
-      all|a|ALL) INSTALL_HY2=1; INSTALL_WEB=1; REALITY=1; NET_TUNE=1 ;;
+      3) (( REALITY_LOCK )) || REALITY=1 ;;
+      4) (( NET_TUNE_LOCK )) || NET_TUNE=1 ;;
+      all|a|ALL) INSTALL_HY2=1; INSTALL_WEB=1
+                 (( REALITY_LOCK )) || REALITY=1
+                 (( NET_TUNE_LOCK )) || NET_TUNE=1 ;;
       *) die "无效选择: $it" ;;
     esac
   done
@@ -1180,6 +1186,11 @@ issue_cert() {
   if [[ -n "$EMAIL" ]]; then args+=(--email "$EMAIL"); else args+=(--register-unsafely-without-email); fi
   if (( INSTALL_HY2 )); then args+=(--deploy-hook "/usr/local/bin/hysteria2-cert-hook.sh"); fi
 
+  if (( ! INSTALL_WEB && ! INSTALL_HY2 )); then
+    log "仅部署 REALITY：它借用目标站点的证书，无需为本机域名签发证书，跳过 certbot"
+    CERT_OK=0
+    return 0
+  fi
   if (( INSTALL_WEB )); then
     if (( REALITY )); then
       (( DRY_RUN )) || mkdir -p "$ACME_ROOT" 2>/dev/null || true
@@ -1457,9 +1468,9 @@ main() {
       --yes|-y)  ASSUME_YES=1 ;;
       --redeploy) REDEPLOY_OK=1 ;;
       --optimize) NET_TUNE=1 ;;
-      --no-optimize) NET_TUNE=0 ;;
+      --no-optimize) NET_TUNE=0; NET_TUNE_LOCK=1 ;;
       --reality) REALITY=1 ;;
-      --no-reality) REALITY=0 ;;
+      --no-reality) REALITY=0; REALITY_LOCK=1 ;;
       --check|--status) CHECK_ONLY=1 ;;
       --show-secret) SHOW_SECRET=1 ;;
       --help|-h) usage; exit 0 ;;
@@ -1497,8 +1508,12 @@ main() {
   fi
 
   ask_menu
-  if (( REALITY )) && (( INSTALL_WEB == 0 )) && systemctl is-active --quiet nginx 2>/dev/null; then
-    die "REALITY 单独安装需要 80 端口做证书校验，但本机 nginx 正在占用 80。请把「2) 伪装网页」一起选上（REALITY 会复用它的证书与本地 8443 回落）"
+  if (( REALITY )) && (( INSTALL_WEB == 0 )) && (( INSTALL_HY2 == 0 )); then
+    local ss443=""
+    ss443="$(ss -ltnH 'sport = :443' 2>/dev/null || true)"
+    if [[ -n "$ss443" && "$(systemctl is-active xray-reality 2>/dev/null || true)" != active ]]; then
+      die "443/TCP 已被其它服务占用，REALITY 无法监听。请把「2) 伪装网页」一起选上（这样 nginx 会退到本机 $NGX_TLS_PORT，443 让给 REALITY）"
+    fi
   fi
   if (( INSTALL_WEB )); then
     ask_masq
