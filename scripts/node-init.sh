@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.9 · 作者：脚本编写1号
+# VERSION: 0.6.0 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -31,13 +31,14 @@
 # 0.5.7 变更：修两处竞态——ACME 探针重试（nginx reload 异步）、Xray 启动检查等 systemd 自动重启（最多 16s），避免误判失败
 # 0.5.8 变更：apt 增加 DPkg::Lock::Timeout=180（等 unattended-upgrades 释放锁），失败提示区分锁占用与 EOL
 # 0.5.9 变更：装依赖前检测 unattended-upgrades 并等待/停止它，避免新装系统 dpkg 锁长时间占用导致 apt 失败
+# 0.6.0 变更：--check 的伪装模式改按 nginx 站点（proxy_pass/本地目录）判断，修 REALITY 下改了转发仍显示 file 模式的问题
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.9"
+SCRIPT_VERSION="0.6.0"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -366,6 +367,24 @@ config_masq_mode() { # 只读：伪装模式（proxy/file）
   printf '%s' "$m"
 }
 
+site_masq_mode() { # 只读：按 nginx 站点判断（proxy_pass vs 本地目录），无站点则返回空
+  local f=""
+  f="/etc/nginx/sites-available/$(detect_domain)"
+  [[ -f "$f" ]] || { printf ''; return 0; }
+  if grep -q 'proxy_pass' "$f" 2>/dev/null; then
+    printf 'proxy'
+  elif grep -q "root $MASQ_DIR" "$f" 2>/dev/null; then
+    printf 'file'
+  fi
+}
+
+site_masq_target() { # 只读：nginx 里的 proxy_pass 目标（没有则空）
+  local f=""
+  f="/etc/nginx/sites-available/$(detect_domain)"
+  [[ -f "$f" ]] || { printf ''; return 0; }
+  awk '/proxy_pass[[:space:]]/{sub(/^[[:space:]]*proxy_pass[[:space:]]*/,""); sub(/;[[:space:]]*$/,""); print; exit}' "$f" 2>/dev/null || true
+}
+
 config_masq_target() { # 只读：伪装目标（proxy→url / file→dir）
   local t="" m=""
   m="$(config_masq_mode)"
@@ -440,7 +459,10 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
 
   iat="$(state_get installed_at)"
   [[ -z "$NODE_NAME" ]] && NODE_NAME="$(state_get node_name)"
-  mode="$(config_masq_mode)"; target="$(config_masq_target)"
+  mode="$(site_masq_mode)"; target="$(site_masq_target)"
+  [[ -z "$mode" ]] && mode="$(config_masq_mode)"
+  [[ -z "$mode" ]] && mode="$(state_get masq_mode)"
+  [[ -z "$target" ]] && target="$(config_masq_target)"
   line="已部署 · ${dom:-域名未知}"
   [[ -n "$mode" ]] && line+=" · $mode 模式"
   [[ -n "$target" ]] && line+=" → $target"
