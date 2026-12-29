@@ -7,14 +7,15 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.1.0 · 作者：脚本编写1号
+# VERSION: 0.1.1 · 作者：脚本编写1号
+# 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.1.1"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -32,6 +33,7 @@ HY_PORT="443"
 HY_PASSWORD=""
 HY2_UNIT="hysteria-server.service"
 CERT_OK=0
+HY2_START_FAIL=0
 
 # ---------- 颜色与日志 ----------
 if [[ -t 1 ]]; then
@@ -282,8 +284,14 @@ install_pkgs() {
   if (( INSTALL_WEB )); then
     pkgs+=(nginx python3-certbot-nginx)
   fi
-  run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
+  if (( DRY_RUN )); then
+    log "[dry-run] 将要执行: apt-get update -qq"
+    log "[dry-run] 将要执行: apt-get install -y -qq ${pkgs[*]}"
+  elif ! env DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+    die "apt-get update 失败。若本机发行版较老（如 Debian 11 / Ubuntu 20.04 等已 EOL 版本），官方源可能已清理旧包——请将软件源切换到 archive.debian.org（Debian）或 old-releases.ubuntu.com（Ubuntu）后重跑本脚本"
+  elif ! env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"; then
+    die "依赖安装失败（详见上方 apt 输出）。若报 404 或包已被移除：多半是系统版本已 EOL，请改用 archive 源后重跑本脚本"
+  fi
   if (( INSTALL_WEB == 0 )); then
     log "（未选伪装网页：证书将使用 certbot standalone 模式签发）"
   fi
@@ -451,7 +459,7 @@ write_hy2_config() {
     masq_block="masquerade:
   type: file
   file:
-    root: $MASQ_DIR"
+    dir: $MASQ_DIR"
   fi
   apply_file /etc/hysteria/config.yaml 644 <<EOF
 # Hysteria2 服务端配置 — 由 $SCRIPT_NAME 生成（$(date '+%F %T')）
@@ -490,9 +498,11 @@ enable_hy2() {
       if systemctl is-active --quiet "$HY2_UNIT"; then
         log "Hysteria2 运行中 OK（日志: journalctl -u $HY2_UNIT）"
       else
+        HY2_START_FAIL=1
         warn "Hysteria2 未处于运行状态，请查看: journalctl -u $HY2_UNIT -n 50"
       fi
     else
+      HY2_START_FAIL=1
       warn "Hysteria2 启动失败，请查看: journalctl -u $HY2_UNIT -n 50"
     fi
   else
@@ -600,7 +610,15 @@ main() {
   fi
 
   if (( INSTALL_HY2 )); then
-    HY_PASSWORD="$(openssl rand -hex 12 2>/dev/null || date +%s%N | sha256sum | cut -c1-24)"
+    HY_PASSWORD=""
+    if [[ -f /etc/hysteria/config.yaml ]]; then
+      HY_PASSWORD="$(awk 'match($0, /^[[:space:]]*password:[[:space:]]*/) {v = substr($0, RLENGTH + 1); sub(/[[:space:]]+$/, "", v); print v; exit}' /etc/hysteria/config.yaml 2>/dev/null || true)"
+    fi
+    if [[ -n "$HY_PASSWORD" ]]; then
+      log "检测到已有 Hysteria2 配置：沿用原 auth 密码（重跑不会使你已发出的客户端链接失效）"
+    else
+      HY_PASSWORD="$(openssl rand -hex 12 2>/dev/null || date +%s%N | sha256sum | cut -c1-24)"
+    fi
   fi
 
   install_pkgs
@@ -618,6 +636,9 @@ main() {
     enable_hy2
   fi
   print_summary
+  if (( HY2_START_FAIL )); then
+    die "有需要人工处理的问题：Hysteria2 未成功运行（见上方 WARN 及 journalctl 输出）"
+  fi
   log "全部完成"
 }
 
