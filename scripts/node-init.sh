@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.4.5 · 作者：脚本编写1号
+# VERSION: 0.5.0 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -21,13 +21,14 @@
 # 0.4.3 变更：Xray 固定 v25.12.8（26.x 的 X25519MLKEM768 REALITY 与 mihomo 不兼容，实测 mihomo 握手失败）
 # 0.4.4 变更：安全与健壮性修复——hy2 config 600 且属主改为服务用户；续期钩子补 nginx reload；REALITY 模式不再误报 443 占用；备份名加纳秒防同秒覆盖；nginx -t 失败给出明确错误
 # 0.4.5 变更：新增节点名称输入（写入 state.json），客户端节点名改为 <名称>-HY2 / <名称>-REALITY，分享链接备注同步
+# 0.5.0 变更（代码审查修复）：证书未到期时补同步到 hysteria；REALITY→非REALITY 时停用 xray 释放 443；dry-run 不创建目录；file 模式不覆盖用户首页；UDP 自占用不再误报；已部署判定要求 installed_at；Xray 按架构下载并校验 SHA256；Xray 配置/私钥改 600；--check 默认脱敏（--show-secret 显示完整）；nginx -t 失败回滚备份；转发 URL 严格校验；systemd 检测用 /run/systemd/system；失败时恢复被停的 Xray
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.4.5"
+SCRIPT_VERSION="0.5.0"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -53,6 +54,7 @@ REALITY_PRIV=""
 REALITY_PUB=""
 REALITY_SID=""
 REALITY_FAIL=0
+XRAY_WAS_STOPPED=0    # 迁移中先停了 Xray：失败退出时尝试恢复
 MASK_MODE=""          # proxy=转发链接 / file=自备文件
 MASK_URL=""
 DOMAIN=""
@@ -64,6 +66,7 @@ HY2_UNIT="hysteria-server.service"
 CERT_OK=0
 HY2_START_FAIL=0
 CHECK_ONLY=0
+SHOW_SECRET=0         # --check 默认对密码脱敏，加此开关才输出完整客户端链接
 REDEPLOY_OK=0
 STATE_FILE="/var/lib/node-init/state.json"
 readonly STATE_FILE
@@ -240,7 +243,7 @@ port_checks() {
   if (( INSTALL_WEB == 0 )) && tcp_in_use 80; then
     warn "80/TCP 已被占用：standalone 模式证书签发可能失败"
   fi
-  if (( INSTALL_HY2 )) && udp_in_use "$HY_PORT"; then
+  if (( INSTALL_HY2 )) && udp_in_use "$HY_PORT" && ! systemctl is-active --quiet "$HY2_UNIT" 2>/dev/null; then
     warn "$HY_PORT/UDP 已被占用：Hysteria2 可能无法启动（可换端口重跑）"
   fi
 }
@@ -288,6 +291,10 @@ state_write() { # $1=success|failed  $2=退出码；尽力而为，绝不因写�
 
 on_exit() { # 退出时记录执行结果（--check / --dry-run 不适用）
   local rc=$?
+  if (( XRAY_WAS_STOPPED )) && (( rc != 0 )) && (( REALITY_FAIL == 0 )); then
+    warn "本次执行失败，尝试恢复之前停掉的 xray-reality"
+    systemctl start xray-reality >/dev/null 2>&1 || warn "Xray 恢复失败，请手动 systemctl start xray-reality"
+  fi
   if (( STATE_ARMED )) && (( ! DRY_RUN )) && (( ! CHECK_ONLY )); then
     if (( rc == 0 )); then
       state_write success 0 || true
@@ -401,7 +408,7 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
 
   [[ -f /etc/hysteria/config.yaml ]] && installed=1
   [[ -f /usr/local/bin/hysteria ]] && installed=1
-  [[ -f "$STATE_FILE" ]] && installed=1
+  [[ -n "$(state_get installed_at)" ]] && installed=1
   if [[ -n "$dom" ]]; then
     [[ -e "/etc/letsencrypt/live/$dom" ]] && installed=1
     [[ -e "/etc/nginx/sites-available/$dom" ]] && installed=1
@@ -540,7 +547,12 @@ run_check() { # --check：紧凑只读状态报告；退出码 0=健康 1=未安
     pass="$(config_password)"
     if [[ -n "$pass" && -n "$dom" ]]; then
       masked="${pass:0:4}…"
-      echo "客户端 hysteria2://$pass@$dom:$hp/?sni=$dom#${NODE_NAME:-$dom}-HY2"
+      if (( SHOW_SECRET )); then
+        echo "客户端 hysteria2://$pass@$dom:$hp/?sni=$dom#${NODE_NAME:-$dom}-HY2"
+      else
+        echo "客户端 hysteria2://***@$dom:$hp/?sni=$dom#${NODE_NAME:-$dom}-HY2"
+        echo "       （密码已脱敏；需要完整链接请用 --check --show-secret，或看 /root/hysteria2-info.txt）"
+      fi
       echo "       （链接含明文密码；脱敏 $masked，共 ${#pass} 位）"
     else
       echo "客户端 无法生成（缺密码或域名）"
@@ -587,6 +599,9 @@ ask_masq() {
     1)
       MASK_MODE="proxy"
       read -r -p "请输入要转发的网页链接（含 http:// 或 https://）: " MASK_URL || die "输入被中断"
+      if [[ ! "$MASK_URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%/-]*)?$ ]]; then
+        die "链接格式不合法（只允许 http(s)://主机[:端口][/路径]，不能含空格、引号、#、;、{、} 等字符）"
+      fi
       [[ "$MASK_URL" =~ ^https?://[^[:space:]]+$ ]] || die "链接格式不正确: $MASK_URL"
       ;;
     2) MASK_MODE="file" ;;
@@ -641,11 +656,11 @@ show_current_state() { # 只读：打印一份 --check 状态报告（复用，�
   return "$rc"
 }
 
-is_deployed() { # 只读：本机是否已部署过（任一痕迹即视为已部署）
+is_deployed() { # 只读：本机是否已部署过（状态文件需 installed_at 非空才算痕迹）
   local d=""
   [[ -f /etc/hysteria/config.yaml ]] && return 0
   [[ -f /usr/local/bin/hysteria ]] && return 0
-  [[ -f "$STATE_FILE" ]] && return 0
+  [[ -n "$(state_get installed_at)" ]] && return 0
   d="$(detect_domain)"
   [[ -n "$d" && -e "/etc/nginx/sites-available/$d" ]] && return 0
   [[ -n "$d" && -d "/etc/letsencrypt/live/$d" ]] && return 0
@@ -755,7 +770,20 @@ reality_dest_and_sni() { # 输出 dest 与 SNI（无伪装站点时借用真实�
 }
 
 install_xray() {
-  local url="https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION/Xray-linux-64.zip"
+  local pkg=""
+  case "$(uname -m)" in
+    x86_64|amd64) XRAY_ARCH="64" ;;
+    aarch64|arm64) XRAY_ARCH="arm64-v8a" ;;
+    armv7l|armv7) XRAY_ARCH="arm32-v7a" ;;
+    *) die "不支持的 CPU 架构: $(uname -m)（REALITY 需要 x86_64 / arm64 / armv7）" ;;
+  esac
+  local pkg="Xray-linux-$XRAY_ARCH.zip"
+  local url="https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION/$pkg"
+  local want="" tmpd=""
+  case "$XRAY_ARCH" in
+    64) want="97f20fed49750c24fc389c2946549ba2a374907e07e9adb2ce75799dd80088d9" ;;
+    *)  want="" ;;   # 非 x86_64 暂未内置哈希，仅做基础校验
+  esac
   log "安装 Xray（REALITY）……"
   if (( DRY_RUN )); then
     log "[dry-run] 将要执行: curl -fsSL $url -o /tmp/xray.zip && unzip -oq /tmp/xray.zip -d /tmp/xray && install -m755 /tmp/xray/xray /usr/local/bin/xray"
@@ -770,11 +798,18 @@ install_xray() {
   if command -v xray >/dev/null 2>&1; then
     log "现有 Xray 版本与本脚本固定版本（$XRAY_VERSION）不一致，重新安装（兼容 mihomo 客户端）"
   fi
-  curl -fsSL -o /tmp/xray.zip "$url" || die "Xray 下载失败（检查到 GitHub 的网络）"
-  rm -rf /tmp/xray
-  mkdir -p /tmp/xray
-  unzip -oq /tmp/xray.zip -d /tmp/xray || die "解压 Xray 失败（缺少 unzip？）"
-  install -m 755 /tmp/xray/xray /usr/local/bin/xray
+  tmpd="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpd'" RETURN
+  curl -fsSL -o "$tmpd/xray.zip" "$url" || die "Xray 下载失败（检查到 GitHub 的网络）"
+  if [[ -n "$want" ]]; then
+    printf '%s  %s\n' "$want" "$tmpd/xray.zip" | sha256sum -c - >/dev/null 2>&1 \
+      || die "Xray 压缩包哈希校验失败（期望 $want）——下载可能被篡改或版本不匹配"
+    log "Xray 压缩包哈希校验通过"
+  fi
+  unzip -oq "$tmpd/xray.zip" -d "$tmpd" || die "解压 Xray 失败（缺少 unzip？）"
+  [[ -x "$tmpd/xray" ]] || die "Xray 解压后未找到 xray 可执行文件"
+  install -m 755 "$tmpd/xray" /usr/local/bin/xray
   log "Xray 已安装: $(/usr/local/bin/xray version 2>/dev/null | head -1)"
 }
 
@@ -799,6 +834,9 @@ gen_reality_keys() { # 已有配置则沿用（幂等，避免已发出的客户
   if [[ -z "$REALITY_PUB" && -n "$REALITY_PRIV" ]]; then
     REALITY_PUB="$(/usr/local/bin/xray x25519 -i "$REALITY_PRIV" 2>/dev/null | awk '/PublicKey|Password/{print $NF; exit}' || true)"
   fi
+  if [[ -z "$REALITY_PRIV" || -z "$REALITY_UUID" || -z "$REALITY_SID" ]]; then
+    die "REALITY 凭据生成失败（私钥/uuid/shortId 为空）——常见原因是 xray 二进制与当前架构不匹配，请检查 /usr/local/bin/xray version"
+  fi
   log "REALITY 凭据就绪（uuid ${REALITY_UUID:0:8}…，shortId ${REALITY_SID:0:8}…）"
 }
 
@@ -806,8 +844,8 @@ write_xray_config() {
   local dest="" sni=""
   IFS=$'\t' read -r dest sni < <(reality_dest_and_sni) || true
   log "写入 Xray 配置（REALITY dest=$dest / SNI=$sni）……"
-  mkdir -p "${XRAY_CONF%/*}" 2>/dev/null || true
-  apply_file "$XRAY_CONF" 644 <<JSON
+  if (( ! DRY_RUN )); then mkdir -p "${XRAY_CONF%/*}" 2>/dev/null || true; fi
+  apply_file "$XRAY_CONF" 600 <<JSON
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
@@ -904,11 +942,14 @@ install_pkgs() {
 
 install_hy2() {
   log "安装 Hysteria2（官方脚本 https://get.hy2.sh）……"
-  local tmp="/tmp/hy2-install.$$.sh" unit=""
+  local tmp="" unit=""
   if (( DRY_RUN )); then
     log "[dry-run] 将要执行: curl -fsSL https://get.hy2.sh/ -o $tmp && bash $tmp"
   else
-    curl -fsSL https://get.hy2.sh/ -o "$tmp"
+    tmp="$(mktemp /tmp/hy2-install.XXXXXX.sh)"
+    # shellcheck disable=SC2064
+    trap "rm -f '$tmp'" RETURN
+    curl -fsSL --proto '=https' --tlsv1.2 https://get.hy2.sh/ -o "$tmp"
     [[ -s "$tmp" ]] || die "Hysteria2 安装脚本下载失败（内容为空）"
     bash "$tmp"
     rm -f "$tmp"
@@ -931,8 +972,10 @@ install -d -m 750 -o "\$OWN" -g "\$OWN" "\$DIR"
 for f in fullchain.pem privkey.pem; do
   install -m 640 -o "\$OWN" -g "\$OWN" "/etc/letsencrypt/live/$DOMAIN/\$f" "\$DIR/\$f"
 done
-systemctl restart $HY2_UNIT || true
-# REALITY 模式下 nginx(本机 8443) 也持有该证书，续期后需重载才会用新证书
+if systemctl list-unit-files "$HY2_UNIT" --no-legend 2>/dev/null | grep -q .; then
+  systemctl restart $HY2_UNIT || true
+fi
+# REALITY 模式下 nginx(本机 8443) 也持有该证书，签发/续期后必须重载才会用新证书
 if systemctl is-active --quiet nginx; then nginx -s reload || true; fi
 EOF
 }
@@ -940,6 +983,10 @@ EOF
 write_placeholder_site() {
   log "创建自备网页目录: $MASQ_DIR（放入你的网页后无需改 Nginx）"
   run install -d -m 755 "$MASQ_DIR"
+  if [[ -e "$MASQ_DIR/index.html" ]]; then
+    log "已存在 $MASQ_DIR/index.html，保留不动（如需重置请先移走该文件）"
+    return 0
+  fi
   apply_file "$MASQ_DIR/index.html" 644 <<'EOF'
 <!doctype html>
 <html lang="zh-CN">
@@ -983,7 +1030,20 @@ nginx_reload() {
     log "[dry-run] 将要执行: nginx -t && systemctl reload/enable nginx"
     return 0
   fi
-  nginx -t >/dev/null 2>&1 || die "Nginx 配置校验失败（nginx -t）：修复后重跑本脚本"
+  if ! nginx -t >/dev/null 2>&1; then
+    local bak=""
+    local f=""
+    for f in /etc/nginx/sites-available/"$DOMAIN".bak.*; do
+      [[ -e "$f" ]] || continue
+      if [[ -z "$bak" || "$f" -nt "$bak" ]]; then bak="$f"; fi
+    done
+    if [[ -n "$bak" ]]; then
+      warn "Nginx 配置校验失败，回滚到 $bak"
+      install -m 644 -- "$bak" "/etc/nginx/sites-available/$DOMAIN" 2>/dev/null || true
+      nginx -t >/dev/null 2>&1 && nginx -s reload >/dev/null 2>&1 || true
+    fi
+    die "Nginx 配置校验失败（nginx -t）：已尝试回滚，请检查 nginx -t 输出后重跑"
+  fi
   if systemctl is-active --quiet nginx; then
     systemctl reload nginx
     log "Nginx 已重载"
@@ -995,7 +1055,7 @@ nginx_reload() {
 
 write_vhost_reality_bootstrap() { # REALITY 前置：80 只服务 ACME + 跳转
   log "配置 Nginx（REALITY 前置阶段：80 仅 ACME/跳转）……"
-  mkdir -p "$ACME_ROOT" 2>/dev/null || true
+  (( DRY_RUN )) || mkdir -p "$ACME_ROOT" 2>/dev/null || true
   apply_file "/etc/nginx/sites-available/$DOMAIN" 644 <<EOF
 # 由 $SCRIPT_NAME 生成（$DOMAIN）— REALITY 前置阶段
 server {
@@ -1100,7 +1160,7 @@ issue_cert() {
 
   if (( INSTALL_WEB )); then
     if (( REALITY )); then
-      mkdir -p "$ACME_ROOT" 2>/dev/null || true
+      (( DRY_RUN )) || mkdir -p "$ACME_ROOT" 2>/dev/null || true
       run certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" "${args[@]}" \
         || die "证书签发失败（webroot 模式；检查 DNS 指向与 80 端口）。修复后重跑本脚本即可"
       if (( ! DRY_RUN )) && [[ -f "/etc/letsencrypt/renewal/$DOMAIN.conf" ]] \
@@ -1134,6 +1194,11 @@ issue_cert() {
   elif [[ -f "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]]; then
     CERT_OK=1
     log "证书就位: /etc/letsencrypt/live/$DOMAIN/"
+    # 证书未临期时 certbot 不会触发 deploy-hook，这里补一次同步，避免 hy2 拿不到证书
+    if (( INSTALL_HY2 )) && [[ ! -f /etc/hysteria/certs/fullchain.pem ]]; then
+      log "同步证书到 /etc/hysteria/certs/（本次未触发 certbot hook）……"
+      bash /usr/local/bin/hysteria2-cert-hook.sh || warn "证书同步钩子执行失败，Hysteria2 可能无法启动"
+    fi
   else
     CERT_OK=0
     warn "证书未就位：先修复证书问题（多半是 DNS/80 端口），Hysteria2 暂不启动"
@@ -1196,6 +1261,11 @@ enable_hy2() {
     return 0
   fi
   systemctl enable "$HY2_UNIT" >/dev/null 2>&1 || true
+  if [[ ! -f /etc/hysteria/certs/fullchain.pem || ! -f /etc/hysteria/certs/privkey.pem ]]; then
+    HY2_START_FAIL=1
+    warn "证书未同步到 /etc/hysteria/certs/：Hysteria2 不会启动。先执行 bash /usr/local/bin/hysteria2-cert-hook.sh 再 systemctl restart $HY2_UNIT"
+    return 0
+  fi
   if (( CERT_OK )); then
     if systemctl restart "$HY2_UNIT"; then
       sleep 2
@@ -1302,7 +1372,7 @@ tls:
     if (( DRY_RUN )); then
       echo "（dry-run：未实际写入文件）"
     else
-      cat /etc/hysteria/config.yaml
+      awk '/^[[:space:]]*password:/{sub(/password:[^\n]*/, "password: ***（已脱敏）")}1' /etc/hysteria/config.yaml
     fi
     if (( DRY_RUN )); then
       echo
@@ -1369,6 +1439,7 @@ main() {
       --reality) REALITY=1; REALITY_SET=1 ;;
       --no-reality) REALITY=0; REALITY_SET=1 ;;
       --check|--status) CHECK_ONLY=1 ;;
+      --show-secret) SHOW_SECRET=1 ;;
       --help|-h) usage; exit 0 ;;
       *) die "未知参数: $1（用 --help 查看用法）" ;;
     esac
@@ -1446,7 +1517,7 @@ main() {
     if [[ -n "$HY_PASSWORD" ]]; then
       log "检测到已有 Hysteria2 配置：沿用原 auth 密码（重跑不会使你已发出的客户端链接失效）"
     else
-      HY_PASSWORD="$(openssl rand -hex 12 2>/dev/null || date +%s%N | sha256sum | cut -c1-24)"
+      HY_PASSWORD="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-24)"
     fi
   fi
 
@@ -1454,7 +1525,17 @@ main() {
   if (( NET_TUNE )); then apply_net_tuning; fi
   if (( INSTALL_HY2 )); then
     install_hy2
+  fi
+  if (( INSTALL_HY2 || REALITY )); then
     write_cert_hook
+  fi
+  if (( REALITY == 0 )) && [[ "$(systemctl is-active xray-reality 2>/dev/null || true)" == active ]]; then
+    if (( DRY_RUN )); then
+      log "[dry-run] 将要执行: systemctl disable --now xray-reality（本次未启用 REALITY，释放 443 给 nginx）"
+    else
+      log "本次未启用 REALITY：停止并禁用 xray-reality，把 TCP 443 还给 nginx"
+      systemctl disable --now xray-reality >/dev/null 2>&1 || true
+    fi
   fi
   if (( REALITY )); then
     install_xray
@@ -1466,6 +1547,7 @@ main() {
       else
         log "停止现有 Xray 以释放端口（稍后按新拓扑重启）"
         systemctl stop xray-reality || true
+        XRAY_WAS_STOPPED=1
       fi
     fi
   fi
