@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.8 · 作者：脚本编写1号
+# VERSION: 0.5.9 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -30,13 +30,14 @@
 # 0.5.6 变更：新增 --dns-cf（Cloudflare DNS-01 签发），80 端口不可用/域名托管在 Cloudflare 时可用；Token 存 /etc/letsencrypt/cloudflare.ini(600)
 # 0.5.7 变更：修两处竞态——ACME 探针重试（nginx reload 异步）、Xray 启动检查等 systemd 自动重启（最多 16s），避免误判失败
 # 0.5.8 变更：apt 增加 DPkg::Lock::Timeout=180（等 unattended-upgrades 释放锁），失败提示区分锁占用与 EOL
+# 0.5.9 变更：装依赖前检测 unattended-upgrades 并等待/停止它，避免新装系统 dpkg 锁长时间占用导致 apt 失败
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.8"
+SCRIPT_VERSION="0.5.9"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -972,8 +973,26 @@ reality_link() { # 拼接客户端 vless:// 链接
     "$REALITY_UUID" "$host" "$REALITY_PORT" "$sni" "$REALITY_PUB" "$REALITY_SID" "${NODE_NAME:-$sni}"
 }
 
+wait_dpkg_lock() { # 新装系统常见：unattended-upgrades 长时间占着 dpkg 锁
+  local n=0
+  pgrep -f unattended-upgrade >/dev/null 2>&1 || return 0
+  log "检测到 unattended-upgrades 正在后台更新，等它释放 dpkg 锁（最多 3 分钟）……"
+  for n in $(seq 1 18); do
+    sleep 10
+    pgrep -f unattended-upgrade >/dev/null 2>&1 || { log "unattended-upgrades 已结束，继续"; return 0; }
+  done
+  warn "它跑了 3 分钟还没结束，先停掉（不影响系统，timer 之后还会再跑）"
+  systemctl stop unattended-upgrades >/dev/null 2>&1 || true
+  for n in $(seq 1 12); do
+    sleep 5
+    pgrep -f unattended-upgrade >/dev/null 2>&1 || { log "已停止，继续"; return 0; }
+  done
+  warn "仍未停止；apt 可能因锁失败，可手动 systemctl stop unattended-upgrades 后重跑"
+}
+
 install_pkgs() {
   log "安装依赖（apt-get）……"
+  (( DRY_RUN )) || wait_dpkg_lock
   local pkgs=(curl ca-certificates openssl certbot)
   (( REALITY )) && pkgs+=(unzip)
   [[ "$CERT_MODE" == "dns-cf" ]] && pkgs+=(python3-certbot-dns-cloudflare)
