@@ -7,16 +7,17 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.2.0 · 作者：脚本编写1号
+# VERSION: 0.2.1 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
+# 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.2.0"
+SCRIPT_VERSION="0.2.1"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -1046,6 +1047,28 @@ main() {
     die "有需要人工处理的问题：Hysteria2 未成功运行（见上方 WARN 及 journalctl 输出）"
   fi
   log "全部完成"
+  if (( DRY_RUN == 0 )); then
+    local rc=0
+    post_run_status || rc=$?
+    if (( rc != 0 )); then
+      log "ERROR: 收尾状态检测未通过（exit $rc），见上方 ✗ 项"
+      exit "$rc"
+    fi
+  fi
+}
+
+post_run_status() { # 收尾后：检测现有服务并列出（复用 --check，不重复实现）
+  local self="" rc=0
+  self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
+  if [[ -z "$self" || ! -f "$self" ]]; then
+    log "（跳过收尾状态检测：定位不到脚本自身路径，可手动执行 bash $SCRIPT_NAME --check）"
+    return 0
+  fi
+  echo
+  echo "${C_BOLD}========== 当前状态（收尾自检）==========${C_END}"
+  state_write success 0 || true   # 先落本次结果，使下方「上次执行」显示的就是本次
+  bash "$self" --check || rc=$?
+  return "$rc"
 }
 
 main "$@"
