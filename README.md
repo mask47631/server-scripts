@@ -132,7 +132,7 @@ scp root@你的服务器:/root/mihomo.yaml ./mihomo.yaml
 
 重跑脚本会覆盖这个文件，但节点凭据不变（uuid/私钥/shortId/密码都沿用），已导入的客户端不用改。
 
-> 已知兼容性：REALITY 节点在服务端用 Xray 客户端验证通过；个别 mihomo 版本加载后可能报 `REALITY authentication failed`。遇到这种情况用 sing-box / Xray 内核的客户端（或直接用上面的 `vless://` 链接），Hysteria2 节点不受影响。
+> 兼容性：脚本固定安装 **Xray v25.12.8**。Xray 26.x 的 REALITY 改用 X25519MLKEM768（后量子混合密钥交换），mihomo 客户端尚未支持，会报 `REALITY authentication failed` —— 所以这里特意锁版本。生成的两条节点已用 mihomo 1.19.36、sing-box 1.14、Xray 26 客户端实测可用。
 
 ### 注意事项
 

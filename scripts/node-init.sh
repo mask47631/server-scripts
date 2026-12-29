@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.4.2 · 作者：脚本编写1号
+# VERSION: 0.4.3 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -18,13 +18,14 @@
 # 0.4.0 变更：新增 --with-reality（VLESS+Vision+REALITY 占 TCP 443，Nginx 退到本机 8443 承接伪装页，certbot 改 webroot 续期）；--check/收尾输出增加 REALITY 状态与 vless:// 链接
 # 0.4.1 变更：新增 Clash/Mihomo 客户端配置输出（/root/mihomo.yaml，含 hy2 + reality 两个节点）
 # 0.4.2 变更：Clash 配置增加客户端兼容性提示（个别 mihomo 版本 REALITY 握手失败时改用 sing-box/Xray 内核）
+# 0.4.3 变更：Xray 固定 v25.12.8（26.x 的 X25519MLKEM768 REALITY 与 mihomo 不兼容，实测 mihomo 握手失败）
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.4.2"
+SCRIPT_VERSION="0.4.3"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -42,6 +43,7 @@ REALITY_PORT=443
 REALITY_DEST="www.microsoft.com:443"   # 未装 nginx 时借用的真实站点
 REALITY_SNI="www.microsoft.com"
 NGX_TLS_PORT=8443     # REALITY 模式下 nginx 的本地 TLS 端口（REALITY 的回落目标）
+XRAY_VERSION="25.12.8"   # 固定版本：Xray 26.x 的 REALITY 用 X25519MLKEM768(PQ)，mihomo 客户端不兼容
 XRAY_CONF="/usr/local/etc/xray/config.json"
 ACME_ROOT="/var/www/acme"
 REALITY_UUID=""
@@ -732,15 +734,20 @@ reality_dest_and_sni() { # 输出 dest 与 SNI（无伪装站点时借用真实�
 }
 
 install_xray() {
-  local url="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
+  local url="https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION/Xray-linux-64.zip"
   log "安装 Xray（REALITY）……"
   if (( DRY_RUN )); then
     log "[dry-run] 将要执行: curl -fsSL $url -o /tmp/xray.zip && unzip -oq /tmp/xray.zip -d /tmp/xray && install -m755 /tmp/xray/xray /usr/local/bin/xray"
     return 0
   fi
-  if command -v xray >/dev/null 2>&1; then
-    log "Xray 已存在: $(xray version 2>/dev/null | head -1)"
+  local xv=""
+  xv="$(xray version 2>/dev/null | head -1 || true)"
+  if [[ -n "$xv" && "$xv" == *"$XRAY_VERSION"* ]]; then
+    log "Xray 已就位: $(xray version 2>/dev/null | head -1)"
     return 0
+  fi
+  if command -v xray >/dev/null 2>&1; then
+    log "现有 Xray 版本与本脚本固定版本（$XRAY_VERSION）不一致，重新安装（兼容 mihomo 客户端）"
   fi
   curl -fsSL -o /tmp/xray.zip "$url" || die "Xray 下载失败（检查到 GitHub 的网络）"
   rm -rf /tmp/xray
@@ -1200,8 +1207,8 @@ write_clash_config() { # 生成 mihomo(Clash.Meta) 客户端配置
     printf '# 由 %s 生成（%s）— 适用于 Mihomo / Clash.Meta\n' "$SCRIPT_NAME" "$(date '+%F %T')"
     printf '# 需要 mihomo 内核（Clash 原版不支持 hysteria2/vless-reality）\n'
     if (( have_rx )); then
-      printf '# 说明：REALITY 节点已在服务端用 Xray 客户端验证通过；个别 mihomo 版本可能报\n'
-      printf '#       "REALITY authentication failed"，此时请改用 sing-box / Xray 内核的客户端。\n'
+      printf '# 说明：服务端 Xray 固定 %s（26.x 的 PQ REALITY 与部分 mihomo 版本不兼容）\n' "$XRAY_VERSION"
+      printf '#       本配置的 REALITY 节点已用 mihomo 1.19.36 / sing-box 1.14 / Xray 26 客户端实测可用。\n'
     fi
     printf 'mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: true\n\n'
     printf 'proxies:\n'
