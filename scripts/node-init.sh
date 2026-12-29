@@ -7,18 +7,19 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.2.2 · 作者：脚本编写1号
+# VERSION: 0.2.3 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
 # 0.2.2 变更：正式执行前若检测到本机已有部署，必须先确认「是否重新部署」（默认 N，拒绝则零改动退出）
+# 0.2.3 变更：裸跑时先检测并打印现状，再问是否重新部署（默认保持现状退出）；空选择提示改用 --check
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.2.2"
+SCRIPT_VERSION="0.2.3"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -579,7 +580,7 @@ ask_menu() {
   echo "  2) 伪装网页（Nginx + 自动 SSL）"
   local -a sel=()
   read -r -a sel -p "选择 [1 2]: " || die "输入被中断"
-  ((${#sel[@]})) || die "未选择任何项目"
+  ((${#sel[@]})) || die "未选择任何项目（已取消）。只想查看当前状态请用: bash $SCRIPT_NAME --check"
   local it=""
   for it in "${sel[@]}"; do
     case "$it" in
@@ -629,6 +630,19 @@ ask_port() {
   [[ "$p" =~ ^[0-9]+$ ]] || die "端口不合法: $p"
   (( p >= 1 && p <= 65535 )) || die "端口超范围: $p"
   HY_PORT="$p"
+}
+
+show_current_state() { # 只读：打印一份 --check 状态报告（复用，不重复实现）
+  local self="" rc=0
+  self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
+  if [[ -z "$self" || ! -f "$self" ]]; then
+    log "（跳过状态检测：定位不到脚本自身路径，可手动执行 bash $SCRIPT_NAME --check）"
+    return 0
+  fi
+  echo
+  echo "${C_BOLD}========== 当前状态 ==========${C_END}"
+  bash "$self" --check || rc=$?
+  return "$rc"
 }
 
 is_deployed() { # 只读：本机是否已部署过（任一痕迹即视为已部署）
@@ -1013,6 +1027,23 @@ main() {
   check_os
   net_check
 
+  # 已部署：先展示现状，再问是否重新部署（默认保持现状、直接退出）
+  if (( DRY_RUN == 0 )) && is_deployed; then
+    show_current_state || true
+    if (( ASSUME_YES )) && (( REDEPLOY_OK == 0 )); then
+      log "检测到本机已有部署：--yes 不会自动覆盖现有部署"
+      log "确认要重新部署请显式加 --redeploy：bash $SCRIPT_NAME --redeploy --yes"
+      exit 1
+    fi
+    if (( ASSUME_YES == 0 )); then
+      echo
+      if ! confirm "本机已部署。是否重新部署？（覆盖现有配置，旧文件均先备份为 *.bak）" n; then
+        log "已保持现状，未做任何修改。"
+        exit 0
+      fi
+    fi
+  fi
+
   ask_menu
   if (( INSTALL_WEB )); then
     ask_masq
@@ -1029,21 +1060,7 @@ main() {
   port_checks
   show_plan
 
-  if (( DRY_RUN == 0 )) && is_deployed; then
-    if (( ASSUME_YES == 0 )); then
-      if ! confirm "检测到本机已有部署（见上方清单），是否重新部署（覆盖现有配置，旧文件先备份）？" n; then
-        log "已取消重新部署：现有部署保持不变，未做任何更改"
-        log "查看当前状态: bash $SCRIPT_NAME --check"
-        exit 0
-      fi
-    elif (( REDEPLOY_OK == 0 )); then
-      log "检测到本机已有部署：--yes 不会自动覆盖现有部署。"
-      log "确认要重新部署请显式加 --redeploy：bash $SCRIPT_NAME --redeploy --yes"
-      exit 1
-    else
-      log "检测到本机已有部署：已显式指定 --redeploy，继续重新部署"
-    fi
-  elif ! confirm "是否按以上计划开始执行？" y; then
+  if ! confirm "是否按以上计划开始执行？" y; then
     die "已取消，未做任何更改"
   fi
   state_arm
@@ -1087,16 +1104,9 @@ main() {
 }
 
 post_run_status() { # 收尾后：检测现有服务并列出（复用 --check，不重复实现）
-  local self="" rc=0
-  self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
-  if [[ -z "$self" || ! -f "$self" ]]; then
-    log "（跳过收尾状态检测：定位不到脚本自身路径，可手动执行 bash $SCRIPT_NAME --check）"
-    return 0
-  fi
-  echo
-  echo "${C_BOLD}========== 当前状态（收尾自检）==========${C_END}"
+  local rc=0
   state_write success 0 || true   # 先落本次结果，使下方「上次执行」显示的就是本次
-  bash "$self" --check || rc=$?
+  show_current_state || rc=$?
   return "$rc"
 }
 
