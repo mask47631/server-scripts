@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.4.3 · 作者：脚本编写1号
+# VERSION: 0.4.4 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -19,13 +19,14 @@
 # 0.4.1 变更：新增 Clash/Mihomo 客户端配置输出（/root/mihomo.yaml，含 hy2 + reality 两个节点）
 # 0.4.2 变更：Clash 配置增加客户端兼容性提示（个别 mihomo 版本 REALITY 握手失败时改用 sing-box/Xray 内核）
 # 0.4.3 变更：Xray 固定 v25.12.8（26.x 的 X25519MLKEM768 REALITY 与 mihomo 不兼容，实测 mihomo 握手失败）
+# 0.4.4 变更：安全与健壮性修复——hy2 config 600 且属主改为服务用户；续期钩子补 nginx reload；REALITY 模式不再误报 443 占用；备份名加纳秒防同秒覆盖；nginx -t 失败给出明确错误
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.4.3"
+SCRIPT_VERSION="0.4.4"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -129,7 +130,7 @@ apply_file() { # $1=目标路径 [$2=权限，默认644]；内容读自 stdin
   fi
   if [[ -e "$dest" ]]; then
     local bak=""
-    bak="${dest}.bak.$(date +%F-%H%M%S)"
+    bak="${dest}.bak.$(date +%F-%H%M%S.%N)"
     cp -a -- "$dest" "$bak"
     log "已备份: $bak"
   fi
@@ -224,11 +225,15 @@ port_checks() {
     warn "缺少 ss 命令，跳过端口占用检查"
     return 0
   fi
-  if (( INSTALL_WEB )) && tcp_in_use 80; then
+  if (( INSTALL_WEB )) && tcp_in_use 80 && ! systemctl is-active --quiet nginx 2>/dev/null; then
     warn "80/TCP 已被占用：若非 Nginx 在监听，证书签发可能失败"
   fi
-  if (( INSTALL_WEB )) && tcp_in_use 443; then
+  if (( INSTALL_WEB )) && (( REALITY == 0 )) && tcp_in_use 443 && ! systemctl is-active --quiet nginx 2>/dev/null; then
     warn "443/TCP 已被占用：若非 Nginx 在监听，请先处理"
+  fi
+  # REALITY 模式：443 本来就该由 Xray 占用，不再告警（仅当被非 xray 进程占用时提示）
+  if (( REALITY )) && tcp_in_use 443 && ! systemctl is-active --quiet xray-reality 2>/dev/null; then
+    warn "443/TCP 已被非 Xray 进程占用：REALITY 将无法监听 443，请先处理"
   fi
   if (( INSTALL_WEB == 0 )) && tcp_in_use 80; then
     warn "80/TCP 已被占用：standalone 模式证书签发可能失败"
@@ -911,6 +916,8 @@ for f in fullchain.pem privkey.pem; do
   install -m 640 -o "\$OWN" -g "\$OWN" "/etc/letsencrypt/live/$DOMAIN/\$f" "\$DIR/\$f"
 done
 systemctl restart $HY2_UNIT || true
+# REALITY 模式下 nginx(本机 8443) 也持有该证书，续期后需重载才会用新证书
+if systemctl is-active --quiet nginx; then nginx -s reload || true; fi
 EOF
 }
 
@@ -956,10 +963,12 @@ nginx_content_block() { # 输出站点内容片段（http/tls 两种 vhost 复�
 }
 
 nginx_reload() {
-  run nginx -t
   if (( DRY_RUN )); then
-    log "[dry-run] 将要执行: systemctl reload/enable nginx"
-  elif systemctl is-active --quiet nginx; then
+    log "[dry-run] 将要执行: nginx -t && systemctl reload/enable nginx"
+    return 0
+  fi
+  nginx -t >/dev/null 2>&1 || die "Nginx 配置校验失败（nginx -t）：修复后重跑本脚本"
+  if systemctl is-active --quiet nginx; then
     systemctl reload nginx
     log "Nginx 已重载"
   else
@@ -1130,7 +1139,7 @@ write_hy2_config() {
   file:
     dir: $MASQ_DIR"
   fi
-  apply_file /etc/hysteria/config.yaml 644 <<EOF
+  apply_file /etc/hysteria/config.yaml 600 <<EOF
 # Hysteria2 服务端配置 — 由 $SCRIPT_NAME 生成（$(date '+%F %T')）
 listen: :$HY_PORT
 
@@ -1153,6 +1162,16 @@ quic:
   maxIdleTimeout: 60s
   keepAlivePeriod: 10s
 EOF
+  if (( ! DRY_RUN )); then
+    # 配置含明文密码：只让运行该服务的用户可读（服务非 root 时尤其重要）
+    local svc_user="" svc_group=""
+    svc_user="$(systemctl show "$HY2_UNIT" -p User --value 2>/dev/null || true)"
+    [[ -z "$svc_user" ]] && svc_user="hysteria"
+    if id -u "$svc_user" >/dev/null 2>&1; then
+      svc_group="$(id -gn "$svc_user" 2>/dev/null || echo "$svc_user")"
+      chown "$svc_user:$svc_group" /etc/hysteria/config.yaml 2>/dev/null || true
+    fi
+  fi
 }
 
 enable_hy2() {
