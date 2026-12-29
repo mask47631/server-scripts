@@ -7,7 +7,7 @@
 #        输入域名后自动签发并续期 Let's Encrypt 证书（HTTP-01）；
 #        结束后输出 Hysteria2 服务端配置 + 客户端分享链接。
 #        安全声明：不改防火墙、不动 SSH；覆盖前均备份为 *.bak.<时间戳>。
-# VERSION: 0.5.6 · 作者：脚本编写1号
+# VERSION: 0.5.7 · 作者：脚本编写1号
 # 0.1.1 变更：修复 masquerade.file 键名（root→dir）；重跑沿用原 auth 密码；apt 失败给出 EOL 提示；Hysteria2 启动失败改为非零退出
 # 0.2.0 变更：新增只读状态检查 --check（安装痕迹/组件/服务/端口/证书/配置摘要/上次执行；退出码 0=健康 1=未安装 2=异常）；执行前列出「已安装检测 + 将改动/保持不变」；新增状态文件 /var/lib/node-init/state.json（dry-run 与 --check 不写）；非 root/无 systemd/无 ss 自动降级
 # 0.2.1 变更：执行结束后自动做一次状态检查并输出「当前状态」（服务/端口/证书/配置），异常则非零退出——即「跑脚本 → 检测现有服务 → 列出来」
@@ -28,13 +28,14 @@
 # 0.5.4 变更：--check 在 REALITY 模式下增加 8443 回落站点监听检查
 # 0.5.5 变更：签发前增加本机 ACME 自检（80 是否真能返回挑战文件）；失败提示改为可执行的排查清单
 # 0.5.6 变更：新增 --dns-cf（Cloudflare DNS-01 签发），80 端口不可用/域名托管在 Cloudflare 时可用；Token 存 /etc/letsencrypt/cloudflare.ini(600)
+# 0.5.7 变更：修两处竞态——ACME 探针重试（nginx reload 异步）、Xray 启动检查等 systemd 自动重启（最多 16s），避免误判失败
 #
 set -euo pipefail
 umask 022
 
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-SCRIPT_VERSION="0.5.6"
+SCRIPT_VERSION="0.5.7"
 readonly SCRIPT_VERSION
 MASQ_DIR="/var/www/masq"
 readonly MASQ_DIR
@@ -947,10 +948,16 @@ enable_xray() {
   systemctl daemon-reload
   systemctl enable xray-reality >/dev/null 2>&1 || true
   systemctl restart xray-reality
-  sleep 2
-  if [[ "$(systemctl is-active xray-reality 2>/dev/null || true)" != active ]]; then
+  # 443 可能仍被 nginx 旧 worker 短暂占用，systemd 会自动重启（RestartSec=3），最多等 15 秒
+  local xst="" _n=0
+  for _n in 1 2 3 4 5 6 7 8; do
+    sleep 2
+    xst="$(systemctl is-active xray-reality 2>/dev/null || true)"
+    [[ "$xst" == active ]] && break
+  done
+  if [[ "$xst" != active ]]; then
     REALITY_FAIL=1
-    warn "Xray 未成功启动：journalctl -u xray-reality -n 50 查看"
+    warn "Xray 未成功启动（已等待 16 秒）：journalctl -u xray-reality -n 50 查看"
   else
     log "Xray 已运行（REALITY 监听 TCP $REALITY_PORT）"
   fi
@@ -1239,9 +1246,12 @@ issue_cert() {
         local probe=".ni-probe-$$" probe_ok=0
         mkdir -p "$ACME_ROOT/.well-known/acme-challenge" 2>/dev/null || true
         printf 'ok' > "$ACME_ROOT/.well-known/acme-challenge/$probe" 2>/dev/null || true
-        local probe_body=""
-        probe_body="$(curl -fsS --max-time 5 -H "Host: $DOMAIN" "http://127.0.0.1/.well-known/acme-challenge/$probe" 2>/dev/null || true)"
-        [[ "$probe_body" == "ok" ]] && probe_ok=1
+        local probe_body="" _t=0
+        for _t in 1 2 3 4 5 6; do
+          probe_body="$(curl -fsS --max-time 5 -H "Host: $DOMAIN" "http://127.0.0.1/.well-known/acme-challenge/$probe" 2>/dev/null || true)"
+          [[ "$probe_body" == "ok" ]] && { probe_ok=1; break; }
+          sleep 1
+        done
         rm -f "$ACME_ROOT/.well-known/acme-challenge/$probe" 2>/dev/null || true
         if (( probe_ok )); then
           log "本机 ACME 自检通过：80 端口能返回挑战文件"
