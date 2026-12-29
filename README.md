@@ -1,98 +1,68 @@
 # server-scripts
 
-> 服务器运维 Shell 脚本集合 —— 安全、幂等、可无人值守。
-> Safe, idempotent shell scripts for unattended servers.
+节点服务器初始化脚本：Hysteria2 + Nginx 伪装站点 + Let's Encrypt 证书 + 自动续期。
 
-机器没人看管的时候，脚本就是替你盯着的那双手。本仓库存放这样的脚本：**巡检、备份、日志处理、部署发布、批量操作**——每一个都能独立运行、能进 cron、能在凌晨三点出事时把现场记录得清清楚楚。
+## 使用方法
 
-## 设计原则（House Rules）
-
-| # | 规则 | 理由 |
-|---|------|------|
-| 1 | `#!/usr/bin/env bash` + `set -euo pipefail` 开头 | 出错立刻停，不带病狂奔 |
-| 2 | 变量必加引号（`"$var"`、`"${arr[@]}"`） | 空格和通配符专治不服 |
-| 3 | 幂等：跑一次和跑一百次，结果一样 | cron 与重试场景的基本盘 |
-| 4 | 改动前先备份 | 后悔药先备好 |
-| 5 | 破坏性操作默认 dry-run，`--apply` 才动真格 | 生产不可逆操作必须先演练 |
-| 6 | 有日志、有退出码（关键步骤带时间戳，失败 `exit N`） | 没日志的脚本等于没写 |
-| 7 | 危险命令加守卫（`${VAR:?}`、`mktemp`、`trap ... EXIT`） | 现场要收干净 |
-| 8 | 可读性 > 炫技（文件头注释 + `usage()`） | 三个月后的你会感谢现在的自己 |
-| 9 | 交付前自查：空跑一遍、列预期输出、给回滚方法 | 让脚本稳稳地跑，让人安心地睡 |
-
-## 目录结构
-
-```
-scripts/    # 各功能脚本（巡检 / 备份 / 日志 / 部署……），每个自带 usage
-lib/        # 公共函数库（日志、重试、告警），供 scripts/ 引用
-config/     # 配置样例（*.conf.example；真实配置不进仓库）
-docs/       # 运行手册与补充文档
-```
-
-## 脚本骨架
-
-新脚本从这里起步：
+### 1. 下载
 
 ```bash
-#!/usr/bin/env bash
-#
-# NAME:  <脚本名>.sh — 一句话说明用途
-# USAGE: ./<脚本名>.sh [--apply] [--help]
-# NOTE:  默认 dry-run；--apply 才真正执行。回滚：<怎么回滚>
-#
-set -euo pipefail
-
-log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
-die() { log "ERROR: $*" >&2; exit 1; }
-
-usage() {
-  cat <<'EOF'
-用法: <脚本名>.sh [--apply]
-  --apply  真正执行（默认只输出计划）
-EOF
-}
-
-main() {
-  local apply=0
-  while (( $# )); do
-    case "$1" in
-      --apply)   apply=1 ;;
-      --help|-h) usage; exit 0 ;;
-      *)         die "未知参数: $1（试试 --help）" ;;
-    esac
-    shift
-  done
-
-  # 1) 前置检查 → 2) 输出执行计划 → 3) 仅当 apply=1 才动手
-  (( apply )) || { log "dry-run 完毕；确认无误后加 --apply 执行"; exit 0; }
-}
-
-main "$@"
+curl -fsSL https://mask47631.github.io/server-scripts/scripts/node-init.sh -o node-init.sh
+sha256sum node-init.sh     # 可选：核对下载完整性
 ```
 
-## 使用方式
+备用地址：`https://raw.githubusercontent.com/mask47631/server-scripts/main/scripts/node-init.sh`
+
+### 2. 查看当前状态（只读）
 
 ```bash
-git clone https://github.com/mask47631/server-scripts.git
-cd server-scripts
-
-./scripts/disk-check.sh                  # 默认 dry-run，先看计划
-sudo ./scripts/disk-check.sh --apply     # 确认无误再动真格
+bash node-init.sh --check
 ```
 
-⚠️ 动生产之前：先在测试机或快照上跑一遍；心里备好回滚方案。
+不必用 root，也不会改动任何文件。输出一段摘要（服务、端口、证书、软件版本、上次执行、客户端链接），并用退出码表示结果：
 
-## 新增脚本
+| 退出码 | 含义 |
+|---|---|
+| `0` | 已安装且健康 |
+| `1` | 未安装（本机没执行过） |
+| `2` | 已安装但存在异常（逐条列出） |
 
-1. 放进 `scripts/`，命名 `kebab-case.sh`（如 `disk-check.sh`）；
-2. 带文件头（用途 / 用法 / 注意事项）和 `usage()`；
-3. 默认 dry-run；破坏性操作必须是显式开关；
-4. 自测：空跑一遍，列出预期输出与回滚方式；
-5. 提交信息用：`add: <脚本> — <用途>`。
+### 3. 预演（不落地）
+
+```bash
+bash node-init.sh --dry-run
+```
+
+走完整个交互与检查，只打印"将要执行"的动作，不写任何文件，不需要 root。
+
+### 4. 正式安装 / 重新部署
+
+```bash
+sudo bash node-init.sh                    # 交互式
+sudo bash node-init.sh --yes              # 跳过确认（已部署时会被拒绝，防误覆盖）
+sudo bash node-init.sh --redeploy --yes   # 明确覆盖重装（原文件先备份为 *.bak.<时间戳>）
+```
+
+已经部署过的机器直接裸跑时，脚本会先打印状态摘要，再问"是否重新部署"，**默认 N**——直接回车即保持现状退出，零改动。
+
+### 5. 参数速查
+
+| 参数 | 作用 |
+|---|---|
+| `--check`（别名 `--status`） | 只读状态摘要，退出码 0/1/2 |
+| `--dry-run` | 预演，不改任何文件 |
+| `--yes` / `-y` | 跳过执行前确认（已部署需配合 `--redeploy`） |
+| `--redeploy` | 允许在已部署的机器上非交互重装 |
+| `--help` | 显示帮助 |
+
+### 注意事项
+
+- 需要 root（`--check`、`--dry-run` 除外）；目标系统 Debian / Ubuntu + systemd。
+- 域名需先解析到本机，否则 Let's Encrypt 签发会失败。
+- 重复执行不会更换 hysteria2 密码，已发出的客户端链接继续有效。
+- 被覆盖的配置一律先备份为 `*.bak.<时间戳>`；不改防火墙、不改 SSH。
+- 执行结束后会自动检测服务与端口并列出摘要，异常时以非 0 退出。
 
 ## License
 
-[MIT](LICENSE) — 拿去用，改了也欢迎。
-
----
-
-> 维护风格：「脚本编写1号」—— 让脚本稳稳地跑，让人安心地睡。
+[MIT](LICENSE)
